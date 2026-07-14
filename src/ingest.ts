@@ -203,11 +203,30 @@ export function handleMessageSending(
  */
 export function handleReplyDispatch(event: any, ctx: any): void {
   try {
+    // Deep debug: log raw event/ctx structure to diagnose DM reply hook gaps
+    try {
+      const eventKeys = event ? Object.keys(event) : [];
+      const ctxKeys = ctx ? Object.keys(ctx) : [];
+      console.log(`[wa-archive] reply_dispatch RAW: eventKeys=[${eventKeys.join(',')}] ctxKeys=[${ctxKeys.join(',')}]`);
+      if (event) {
+        console.log(`[wa-archive] reply_dispatch event dump: ${JSON.stringify(event, null, 0).slice(0, 500)}`);
+      }
+      if (ctx) {
+        console.log(`[wa-archive] reply_dispatch ctx dump: ${JSON.stringify(ctx, null, 0).slice(0, 500)}`);
+      }
+    } catch (logErr) {
+      console.log(`[wa-archive] reply_dispatch debug log error: ${logErr}`);
+    }
+
     const channel = ctx?.channelId || event?.channelId;
     if (channel && !SUPPORTED_CHANNELS.has(channel)) return;
 
-    const content = event?.content || event?.text || event?.body;
-    const to = event?.to || ctx?.conversationId || ctx?.to;
+    // Expanded field extraction — cover more gateway event shapes
+    const content = event?.content || event?.text || event?.body
+      || event?.message || ctx?.content || ctx?.text || ctx?.body || ctx?.message;
+    const to = event?.to || ctx?.conversationId || ctx?.to
+      || event?.chatId || ctx?.chatId || event?.chat_id || ctx?.chat_id
+      || event?.target || ctx?.target;
     debugLog('reply_dispatch', to || '?', content);
 
     if (!content || content.trim() === 'NO_REPLY' || content.trim() === 'HEARTBEAT_OK') return;
@@ -257,6 +276,76 @@ export function handleReplyDispatch(event: any, ctx: any): void {
   }
 }
 
+/**
+ * Capture outbound DM replies via agent_end hook.
+ * This is the safety net for regular assistant replies that don't fire message_sending.
+ * agent_end provides `messages` (the full conversation snapshot) — we extract
+ * the last assistant message and archive it if not already captured.
+ */
+export function handleAgentEnd(
+  event: { messages?: any[]; success?: boolean; durationMs?: number },
+  ctx: { sessionKey?: string; channelId?: string; agentId?: string }
+): void {
+  try {
+    if (!event.messages || !Array.isArray(event.messages)) return;
+    const channelId = ctx.channelId || '';
+    if (channelId && !SUPPORTED_CHANNELS.has(channelId)) return;
+
+    // Extract session key to derive chat ID
+    const sessionKey = ctx.sessionKey || '';
+    // Session keys look like: agent:main:whatsapp:direct:+972547552872
+    const parts = sessionKey.split(':');
+    const chatId = parts[parts.length - 1] || '';
+    if (!chatId) return;
+
+    // Only capture DM replies (not groups — those already fire message_sending)
+    if (chatId.endsWith('@g.us')) return;
+
+    // Find the last assistant message in the conversation
+    const lastAssistant = [...event.messages].reverse().find(
+      (m: any) => m.role === 'assistant' && m.content && typeof m.content === 'string'
+    );
+    if (!lastAssistant) return;
+
+    const content = lastAssistant.content;
+    if (!content || content.trim() === 'NO_REPLY' || content.trim() === 'HEARTBEAT_OK') return;
+
+    // Dedup: skip if message_sending already captured this
+    if (hasRecentOutbound(chatId, content, 30000)) {
+      debugLog('agent_end:DEDUP', chatId, content);
+      return;
+    }
+
+    debugLog('agent_end:CAPTURE', chatId, content);
+
+    insertMessage({
+      id: `ae-${randomUUID()}`,
+      session_key: sessionKey,
+      chat_id: chatId,
+      chat_type: 'direct',
+      chat_name: null,
+      sender_id: null,
+      sender_name: outboundSenderName,
+      timestamp: Date.now(),
+      content,
+      media_local_path: null,
+      media_url: null,
+      media_type: null,
+      reply_to_id: null,
+      is_from_me: 1,
+      direction: 'outbound',
+      channel: channelId || 'whatsapp',
+      account_id: null,
+      metadata: JSON.stringify({ capturedVia: 'agent_end' }),
+      created_at: Date.now(),
+    });
+
+    queueEmbedding(`ae-${chatId}-${Date.now()}`, content);
+  } catch (err) {
+    console.error('[wa-archive] Error processing agent_end:', err);
+  }
+}
+
 export function handleMessagePreprocessed(event: any): void {
   try {
     const ctx = event?.context || event;
@@ -278,3 +367,10 @@ export function handleMessagePreprocessed(event: any): void {
     console.error('[wa-archive] Error processing preprocessed message:', err);
   }
 }
+
+// DEBUG: unconditional log to verify agent_end fires at all
+const _origHandleAgentEnd = handleAgentEnd;
+// @ts-ignore
+globalThis.__waArchiveAgentEndDebug = (event: any, ctx: any) => {
+  console.log('[wa-archive] DEBUG agent_end RAW FIRE:', JSON.stringify({ eventKeys: Object.keys(event || {}), ctxKeys: Object.keys(ctx || {}) }));
+};

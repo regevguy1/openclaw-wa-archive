@@ -2,7 +2,7 @@ import path from 'path';
 import { initDb, closeDb } from './db';
 import { configureEmbeddings } from './embeddings';
 import { configureMedia } from './media';
-import { handleMessageReceived, handleMessageSent, handleMessagePreprocessed, handleMessageSending, handleReplyDispatch, setOutboundSenderName } from './ingest';
+import { handleMessageReceived, handleMessageSent, handleMessagePreprocessed, handleMessageSending, handleReplyDispatch, handleAgentEnd, setOutboundSenderName } from './ingest';
 import { buildWaSearchTool } from './tools/wa-search';
 import { buildWaStatsTool } from './tools/wa-stats';
 import { runBackfill, setBackfillSenderName } from './backfill';
@@ -62,6 +62,7 @@ export function register(api: any) {
     ['message_preprocessed', handleMessagePreprocessed],
     ['message_sending', handleMessageSending],
     ['reply_dispatch', handleReplyDispatch],
+    ['agent_end', handleAgentEnd],
     ['llm_output', handleLlmOutput],
   ];
 
@@ -72,24 +73,45 @@ export function register(api: any) {
   const onFn = api.on;
   const onIsNoop = !onFn || onFn === Function.prototype || onFn.name === 'noopOn' || onFn.name === 'noop';
 
+  const registerAllHooks = () => {
+    if (onIsNoop && api.registerHook) {
+      for (const [event, handler] of hooks) {
+        api.registerHook(event, handler, {
+          name: `wa-archive:${event}`,
+          description: `wa-archive: ${event}`,
+        });
+      }
+    } else if (onFn) {
+      for (const [event, handler] of hooks) {
+        api.on(event, handler);
+      }
+    } else {
+      console.error('[wa-archive] No hook registration method available! Messages will NOT be archived.');
+      return false;
+    }
+    return true;
+  };
+
   if (onIsNoop && api.registerHook) {
-    // Newer gateway (≥2026.5.7): api.on is noop, use registerHook
     console.log('[wa-archive] Using registerHook (api.on is noop — gateway ≥2026.5.7)');
-    for (const [event, handler] of hooks) {
-      api.registerHook(event, handler, {
-        name: `wa-archive:${event}`,
-        description: `wa-archive: ${event}`,
-      });
-    }
   } else if (onFn) {
-    // Older gateway (≤2026.4.x): api.on maps to registerTypedHook
     console.log('[wa-archive] Using api.on (gateway ≤2026.4.x)');
-    for (const [event, handler] of hooks) {
-      api.on(event, handler);
-    }
-  } else {
-    console.error('[wa-archive] No hook registration method available! Messages will NOT be archived.');
   }
+
+  registerAllHooks();
+
+  // Workaround: OpenClaw delivery pipeline caches hasHooks() and doesn't
+  // invalidate after hot-reload. Re-register hooks after a delay to ensure
+  // the pipeline picks them up. See: https://github.com/openclaw/openclaw/issues/XXX
+  setTimeout(() => {
+    registerAllHooks();
+    console.log('[wa-archive] Hook re-registration (hot-reload workaround) complete');
+  }, 3000);
+
+  setTimeout(() => {
+    registerAllHooks();
+    console.log('[wa-archive] Hook re-registration (second pass) complete');
+  }, 10000);
 
   // 5. Register tools
   const allowFrom = config.allowFrom || [];

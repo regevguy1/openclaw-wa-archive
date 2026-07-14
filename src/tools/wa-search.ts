@@ -15,6 +15,7 @@ interface SearchParams {
 
 interface SearchResult {
   message_id: string;
+  chat_id: string;
   sender_name: string | null;
   chat_name: string | null;
   timestamp: number;
@@ -189,6 +190,7 @@ function searchFts(
   const sql = `
     SELECT
       m.id AS message_id,
+      m.chat_id,
       m.sender_name,
       m.chat_name,
       m.timestamp,
@@ -221,6 +223,7 @@ async function searchSemantic(
   const sql = `
     SELECT
       m.id AS message_id,
+      m.chat_id,
       m.sender_name,
       m.chat_name,
       m.timestamp,
