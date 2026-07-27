@@ -6,6 +6,7 @@ import { handleMessageReceived, handleMessageSent, handleMessagePreprocessed, ha
 import { buildWaSearchTool } from './tools/wa-search';
 import { buildWaStatsTool } from './tools/wa-stats';
 import { runBackfill, setBackfillSenderName } from './backfill';
+import { startTranscriptSync, stopTranscriptSync, setSyncSenderName } from './sync';
 import { handleLlmOutput } from './costs';
 
 export function register(api: any) {
@@ -34,6 +35,7 @@ export function register(api: any) {
   const botName = config.botName || config.agentName || 'Me';
   setOutboundSenderName(botName);
   setBackfillSenderName(botName);
+  setSyncSenderName(botName);
 
   // 3. Configure media
   if (config.mediaDownload !== false) {
@@ -130,8 +132,16 @@ export function register(api: any) {
     },
   });
 
-  // 7. Register cleanup on shutdown
+  // 7. Transcript sync — safety net for the WhatsApp auto-reply path,
+  // which delivers final assistant replies WITHOUT firing any plugin hooks
+  // (root cause of missing outbound messages). See src/sync.ts.
+  if (config.transcriptSync !== false) {
+    startTranscriptSync(config.transcriptSyncIntervalMs || 15_000);
+  }
+
+  // 8. Register cleanup on shutdown
   api.registerHook?.('shutdown', () => {
+    stopTranscriptSync();
     closeDb();
   }, {
     name: 'wa-archive:shutdown',
