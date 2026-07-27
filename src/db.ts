@@ -287,12 +287,15 @@ export function updateMessageUsage(messageId: string, usage: UsageData): void {
  */
 export function hasRecentOutbound(chatId: string, content: string, windowMs: number = 5000): boolean {
   const now = Date.now();
+  // Match either exact content, or a stored message that CONTAINS this content.
+  // The containment case handles chunked delivery: message_sending captures the
+  // full text once, then message_sent fires per chunk with partial text.
   const sql = `
     SELECT 1 FROM messages
     WHERE chat_id = @chat_id
       AND direction = 'outbound'
-      AND content = @content
       AND timestamp > @since
+      AND (content = @content OR instr(content, @content) > 0)
     LIMIT 1
   `;
   const row = getStmt(sql).get({

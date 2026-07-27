@@ -105,6 +105,16 @@ export function handleMessageSent(event: any): void {
     if (channelId && !SUPPORTED_CHANNELS.has(channelId)) return;
     if (ctx.success === false) return;
 
+    // Dedup: message_sending (primary path) fires just before delivery and
+    // inserts this same message with a random UUID. message_sent then fires
+    // with the real channel message ID — a different ID — so INSERT OR IGNORE
+    // does NOT prevent the duplicate. Skip if already captured recently.
+    const dedupContent = ctx.content || ctx.body || event.content;
+    if (dedupContent && hasRecentOutbound(chatId, dedupContent, 30000)) {
+      debugLog('message_sent:DEDUP', chatId, dedupContent);
+      return;
+    }
+
     const messageId = ctx.messageId || ctx.id || event.messageId || randomUUID();
     const isGroup = deriveIsGroup(chatId, metadata, ctx);
     const chatType = isGroup ? 'group' : 'direct';
