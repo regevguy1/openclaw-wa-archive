@@ -6,7 +6,7 @@ import { handleMessageReceived, handleMessageSent, handleMessagePreprocessed, ha
 import { buildWaSearchTool } from './tools/wa-search';
 import { buildWaStatsTool } from './tools/wa-stats';
 import { runBackfill, setBackfillSenderName } from './backfill';
-import { startTranscriptSync, stopTranscriptSync, setSyncSenderName } from './sync';
+import { startTranscriptSync, stopTranscriptSync, setSyncSenderName, DEFAULT_SYNC_INTERVAL_MS } from './sync';
 import { handleLlmOutput } from './costs';
 
 export function register(api: any) {
@@ -136,7 +136,7 @@ export function register(api: any) {
   // which delivers final assistant replies WITHOUT firing any plugin hooks
   // (root cause of missing outbound messages). See src/sync.ts.
   if (config.transcriptSync !== false) {
-    startTranscriptSync(config.transcriptSyncIntervalMs || 15_000);
+    startTranscriptSync(config.transcriptSyncIntervalMs || DEFAULT_SYNC_INTERVAL_MS);
   }
 
   // 8. Register cleanup on shutdown

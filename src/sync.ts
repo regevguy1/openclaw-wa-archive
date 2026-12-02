@@ -14,7 +14,7 @@
  *   from the archive (~50% of outbound traffic).
  *
  * HOW IT WORKS:
- *   Every `intervalMs` we scan ~/.openclaw/agents/main/sessions/*.jsonl for
+ *   Every `intervalMs` (60s default) we scan ~/.openclaw/agents/main/sessions/*.jsonl for
  *   files modified since the last pass, read only the new bytes (offset is
  *   persisted in the wa_sync_state table), extract text-only assistant
  *   messages from WhatsApp sessions, and insert any that the live hooks
@@ -39,6 +39,9 @@ const SESSIONS_DIR = path.join(
 
 /** Only import transcript entries newer than this on first encounter of a file. */
 const FIRST_RUN_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Per sessions dir: file -> `mtimeMs:size` seen at the end of the last pass (Dec 2 2026). */
+const lastSeen = new Map<string, Map<string, string>>();
 
 /** Content-dedup window: skip insert if same content already stored for chat within ±window. */
 const DEDUP_WINDOW_MS = 30 * 60 * 1000;
@@ -278,6 +281,15 @@ export function runTranscriptSyncOnce(sessionsDir: string = SESSIONS_DIR): numbe
     .readdirSync(sessionsDir)
     .filter((f) => f.endsWith('.jsonl') && !f.includes('trajectory'));
 
+  // Dec 2 2026: only re-read files whose mtime/size changed since the last pass. The in-memory
+  // fingerprint skips the per-file SQLite lookup for the ~all files that did not change; after a
+  // restart the map is empty, so the first pass falls back to wa_sync_state (offset + mtime) and
+  // catches up everything written but not archived (test/test-sync-catchup.js).
+  const cache = lastSeen.get(sessionsDir) || new Map<string, string>();
+  lastSeen.set(sessionsDir, cache);
+  const live = new Set<string>();
+  const stateQ = db.prepare(`SELECT mtime FROM wa_sync_state WHERE file = ?`);
+
   for (const file of files) {
     const filePath = path.join(sessionsDir, file);
     let stat: fs.Stats;
@@ -286,18 +298,22 @@ export function runTranscriptSyncOnce(sessionsDir: string = SESSIONS_DIR): numbe
     } catch {
       continue;
     }
-    const state = db
-      .prepare(`SELECT mtime FROM wa_sync_state WHERE file = ?`)
-      .get(filePath) as { mtime: number } | undefined;
-    if (state && state.mtime >= stat.mtimeMs) continue; // unchanged
+    live.add(filePath);
+    const fp = `${stat.mtimeMs}:${stat.size}`;
+    if (cache.get(filePath) === fp) continue; // unchanged since the last pass
+    const state = stateQ.get(filePath) as { mtime: number } | undefined;
+    if (state && state.mtime >= stat.mtimeMs) { cache.set(filePath, fp); continue; } // unchanged
 
     const sessionId = file.replace('.jsonl', '');
     try {
       total += syncFile(filePath, sessionId, sessionMap[sessionId]).imported;
+      cache.set(filePath, fp);
     } catch (err) {
       console.error(`[wa-archive] transcript sync error for ${file}:`, err);
     }
   }
+
+  if (cache.size > live.size) for (const k of cache.keys()) if (!live.has(k)) cache.delete(k); // deleted/rotated files
 
   if (total > 0) {
     console.log(`[wa-archive] transcript sync imported ${total} outbound message(s)`);
@@ -305,7 +321,11 @@ export function runTranscriptSyncOnce(sessionsDir: string = SESSIONS_DIR): numbe
   return total;
 }
 
-export function startTranscriptSync(intervalMs: number = 15_000): void {
+// Dec 2 2026 (Netanel): 15s -> 60s. 15s (2ec3625, Jul 27) shrank the crash window, but a crash loses
+// nothing: the next start resumes from the wa_sync_state offset (proven in test/test-sync-catchup.js),
+// plus the shutdown flush below. 60s just delays archiving of auto-replies by up to a minute.
+export const DEFAULT_SYNC_INTERVAL_MS = 60_000;
+export function startTranscriptSync(intervalMs: number = DEFAULT_SYNC_INTERVAL_MS): void {
   if (timer) return;
   // First pass shortly after startup, then periodic
   const initial = setTimeout(() => {
