@@ -6,6 +6,12 @@
  *   X-Marko-Thread: <optional thread id, logged>
  *   body: { query, limit?, from_date?, to_date?, chat? }
  *
+ *   POST /plugins/wa-archive/marko/conversation   (Dec 16 2026, Mike)
+ *   body: { id (a search hit id), before? (default 10, max 25), after? (default 10, max 25) }
+ *   → same fields as search, oldest first, the hit has is_hit:true. Unknown id and an id in a chat that
+ *     isn't allowed both return the same 404, so the endpoint can't be used to learn which chats exist.
+ *   Sender is always a display name (phones/jids stripped, else "Unknown").
+ *
  * Safety model (everything fails closed):
  *  - No token configured → 503. Wrong/missing token → 401. Constant-time compare on sha256 digests.
  *  - ONLY chats listed in the allowlist file are searchable. Missing/empty/invalid file → zero hits.
@@ -23,6 +29,9 @@ import path from 'path';
 import type { IncomingMessage, ServerResponse } from 'http';
 
 export const MARKO_SEARCH_PATH = '/plugins/wa-archive/marko/search';
+export const MARKO_CONVERSATION_PATH = '/plugins/wa-archive/marko/conversation';
+const CONV_DEFAULT = 10;
+const CONV_MAX = 25;
 const DUP_WINDOW_MS = 60_000;
 const MAX_BODY = 16 * 1024;
 const DEFAULT_LIMIT = 20;
@@ -213,6 +222,20 @@ function looksLikeId(name: string): boolean {
   return /^\+?\d{6,}$/.test(name) || /@(lid|s\.whatsapp\.net|g\.us)$/.test(name) || STREAM_ID_RE.test(name);
 }
 
+const PHONE_RE = /\+?\d[\d\s\-().]{6,}\d/g;
+
+/** Sender is ALWAYS a display name, never a phone number / jid (Mike, Dec 16 2026). */
+export function displaySender(raw: string | null | undefined, direction: string | null | undefined, botName: string): string {
+  let s = String(raw || '').trim();
+  if (direction === 'outbound' && (!s || s === 'Me')) return botName || 'Nymeria';
+  s = s.replace(/\S+@(lid|s\.whatsapp\.net|g\.us)\b/g, ' ');   // jids
+  s = s.replace(/\(\s*\+?[\d\s\-().]{6,}\)/g, ' ');            // "Mike (+972 54-...)"
+  s = s.replace(PHONE_RE, ' ');                                      // bare phones
+  s = s.replace(/[\s()\-–|,:]+$/g, '').replace(/^[\s()\-–|,:]+/g, '').replace(/\s{2,}/g, ' ').trim();
+  if (!s || looksLikeId(s) || !/\p{L}/u.test(s)) return 'Unknown';
+  return s;
+}
+
 // ── core search (pure, testable) ───────────────────────────────────────────
 export interface Hit {
   id: string;
@@ -226,9 +249,19 @@ export interface Hit {
 
 export interface SearchInput { query: string; limit?: number; from_date?: string; to_date?: string; chat?: string }
 
-export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { results: Hit[]; total: number; note?: string } {
+interface Ctx {
+  db: any;
+  allowed: Map<string, AllowEntry>;
+  deny: Set<string>;
+  deleted: Set<string>;
+  nameFor: (chatId: string, rowName?: string | null, envSubject?: string) => string | null;
+  neighbours: any;
+}
+
+/** Allowlist minus denylist, names, delete list. null = nothing is allowed. */
+function buildContext(o: MarkoSearchOptions): Ctx | null {
   const allow = loadAllowlist(o.allowlistPath);
-  if (allow.length === 0) return { results: [], total: 0, note: 'no chats on the allowlist' };
+  if (allow.length === 0) return null;
   const deny = loadDenylist(o);
   const deleted = loadDeletedIds(o.deletedIdsPath);
 
@@ -237,11 +270,10 @@ export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { res
   const streamsAllowed = readJson(o.streamsAccessPath)?.allowed || {};
   const allowed = new Map<string, AllowEntry>();
   for (const e of allow) if (!deny.has(e.id)) allowed.set(e.id, e);
-  if (allowed.size === 0) return { results: [], total: 0, note: 'no chats on the allowlist' };
+  if (allowed.size === 0) return null;
 
   const db = o.getDb();
   const ids = [...allowed.keys()];
-  const waIds = ids.filter((id) => allowed.get(id)!.source === 'whatsapp');
 
   // Latest non-empty chat_name stored in the DB, per allowed chat.
   const dbNames = new Map<string, string>();
@@ -261,6 +293,77 @@ export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { res
     for (const c of cands) if (typeof c === 'string' && c.trim() && !looksLikeId(c.trim())) return c.trim();
     return null;
   };
+  const neighbours = db.prepare(
+    `SELECT rowid AS rid, content, timestamp FROM messages
+      WHERE chat_id = ? AND timestamp >= ? AND timestamp <= ? AND rowid != ?`
+  );
+  return { db, allowed, deny, deleted, nameFor, neighbours };
+}
+
+const SESSION_OK = (sk: string | null | undefined) =>
+  !sk || (!/^agent:[^:]*:subagent:/.test(sk) && !sk.includes(':cron:'));
+
+/**
+ * Every per-row safety rule shared by search and conversation. Returns null when the row must never be shown:
+ * sub-agent/cron session, deleted, empty after cleanup, cron prompt, not on the allowlist (incl. legacy envelope),
+ * denylisted, nameless chat, test chat, manual delete list, duplicate send within 60s.
+ */
+function rowToHit(o: MarkoSearchOptions, ctx: Ctx, r: any): { hit: Hit; chatId: string } | null {
+  if (!SESSION_OK(r.session_key)) return null;
+  let meta: any = {};
+  try { meta = r.metadata ? JSON.parse(r.metadata) : {}; } catch { meta = {}; }
+  if (meta && (meta.deleted === true || meta.isDeleted === true)) return null;
+
+  const text = cleanText(r.content);
+  if (!text) return null;
+  if (/^\[cron:[0-9a-f-]+/i.test(text)) return null; // cron prompt turns, not chat messages
+
+  // Real chat id: stored one, or the envelope's for legacy session-UUID rows.
+  let chatId: string = r.chat_id;
+  let env: ReturnType<typeof envelopeInfo> = {};
+  if (!ctx.allowed.has(chatId)) {
+    env = envelopeInfo(r.content);
+    if (!env.chatId || !ctx.allowed.has(env.chatId)) return null;
+    chatId = env.chatId;
+  }
+  if (ctx.deny.has(chatId)) return null;
+  const entry = ctx.allowed.get(chatId)!;
+  const name = ctx.nameFor(chatId, r.chat_name, env.subject || envelopeInfo(r.content).subject || meta.streamTitle);
+  if (!name) return null;
+  if (TEST_NAME_RE.test(name)) return null;
+
+  // Manual delete list: archive row id, WhatsApp message id (metadata / envelope), Streams message id.
+  const waMsgId: string | undefined = meta.messageId || meta.message_id || (r.content || '').match(/"message_id"\s*:\s*"([^"]+)"/)?.[1];
+  if (ctx.deleted.has(r.id) || (waMsgId && ctx.deleted.has(waMsgId)) || (meta.streamsMessageId && ctx.deleted.has(meta.streamsMessageId))) return null;
+
+  // Duplicate sends: same chat + same text within 60s → keep only the earliest copy.
+  const near = ctx.neighbours.all(r.chat_id, r.timestamp - DUP_WINDOW_MS, r.timestamp, r.rid) as any[];
+  if (near.some((n) => (n.timestamp < r.timestamp || (n.timestamp === r.timestamp && n.rid < r.rid)) && cleanText(n.content) === text)) return null;
+
+  return {
+    chatId,
+    hit: {
+      id: r.id,
+      source: entry.source,
+      chat: name,
+      sender: displaySender(r.sender_name || env.sender, r.direction, o.botName || 'Nymeria'),
+      time_iso: new Date(r.timestamp).toISOString(),
+      time_israel: israelTime(r.timestamp),
+      text,
+    },
+  };
+}
+
+const ROW_COLS = `m.rowid AS rid, m.id, m.chat_id, m.chat_name, m.chat_type, m.sender_name, m.timestamp, m.content,
+            m.direction, m.channel, m.session_key, m.metadata`;
+const LEGACY_GLOB = `'[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*'`;
+
+export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { results: Hit[]; total: number; note?: string } {
+  const ctx = buildContext(o);
+  if (!ctx) return { results: [], total: 0, note: 'no chats on the allowlist' };
+  const { db, allowed } = ctx;
+  const ids = [...allowed.keys()];
+  const waIds = ids.filter((id) => allowed.get(id)!.source === 'whatsapp');
 
   const limit = Math.max(1, Math.min(Number(input.limit) || DEFAULT_LIMIT, MAX_LIMIT));
   const { fts, terms } = toFtsQuery(input.query);
@@ -273,7 +376,7 @@ export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { res
   // Direct chat match, OR legacy session-UUID rows whose envelope names an allowed WA group.
   const inPh = ids.map(() => '?').join(',');
   const legacy = waIds.map(() => `m.content LIKE ?`).join(' OR ');
-  where += ` AND (m.chat_id IN (${inPh})${legacy ? ` OR (m.chat_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*' AND (${legacy}))` : ''})`;
+  where += ` AND (m.chat_id IN (${inPh})${legacy ? ` OR (m.chat_id GLOB ${LEGACY_GLOB} AND (${legacy}))` : ''})`;
   params.push(...ids, ...waIds.map((id) => `%"${id}"%`));
   // DMs: structurally impossible. The allowlist only accepts @g.us group ids and Streams stream ids, so a
   // phone/@lid/@s.whatsapp.net chat can never match. (chat_type is NOT trusted: some group rows are
@@ -284,70 +387,100 @@ export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { res
 
   const over = Math.min(limit * 10, 1000);
   const rows = db.prepare(
-    `SELECT m.rowid AS rid, m.id, m.chat_id, m.chat_name, m.chat_type, m.sender_name, m.timestamp, m.content,
-            m.direction, m.channel, m.session_key, m.metadata
+    `SELECT ${ROW_COLS}
        FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
       WHERE messages_fts MATCH ? ${where}
       ORDER BY rank LIMIT ${over}`
   ).all(...params) as any[];
 
-  const neighbours = db.prepare(
-    `SELECT rowid AS rid, content, timestamp FROM messages
-      WHERE chat_id = ? AND timestamp >= ? AND timestamp <= ? AND rowid != ?`
-  );
   const chatFilter = typeof input.chat === 'string' && input.chat.trim() ? input.chat.trim().toLowerCase() : null;
 
   const out: Hit[] = [];
   for (const r of rows) {
     if (out.length >= limit) break;
-    let meta: any = {};
-    try { meta = r.metadata ? JSON.parse(r.metadata) : {}; } catch { meta = {}; }
-    if (meta && (meta.deleted === true || meta.isDeleted === true)) continue;
-
-    const text = cleanText(r.content);
-    if (!text) continue;
-    if (/^\[cron:[0-9a-f-]+/i.test(text)) continue; // cron prompt turns, not chat messages
-    const low = text.toLowerCase();
+    const got = rowToHit(o, ctx, r);
+    if (!got) continue;
+    const low = got.hit.text.toLowerCase();
     if (!terms.every((t) => low.includes(t))) continue; // matched only inside envelope/sender metadata
-
-    // Real chat id: stored one, or the envelope's for legacy session-UUID rows.
-    let chatId: string = r.chat_id;
-    let env: ReturnType<typeof envelopeInfo> = {};
-    if (!allowed.has(chatId)) {
-      env = envelopeInfo(r.content);
-      if (!env.chatId || !allowed.has(env.chatId)) continue;
-      chatId = env.chatId;
-    }
-    if (deny.has(chatId)) continue;
-    const entry = allowed.get(chatId)!;
-    const name = nameFor(chatId, r.chat_name, env.subject || envelopeInfo(r.content).subject || meta.streamTitle);
-    if (!name) continue;
-    if (TEST_NAME_RE.test(name)) continue;
-    if (chatFilter && !name.toLowerCase().includes(chatFilter)) continue;
-
-    // Manual delete list: archive row id, WhatsApp message id (metadata / envelope), Streams message id.
-    const waMsgId: string | undefined = meta.messageId || meta.message_id || (r.content || '').match(/"message_id"\s*:\s*"([^"]+)"/)?.[1];
-    if (deleted.has(r.id) || (waMsgId && deleted.has(waMsgId)) || (meta.streamsMessageId && deleted.has(meta.streamsMessageId))) continue;
-
-    // Duplicate sends: same chat + same text within 60s → keep only the earliest copy.
-    const near = neighbours.all(r.chat_id, r.timestamp - DUP_WINDOW_MS, r.timestamp, r.rid) as any[];
-    if (near.some((n) => (n.timestamp < r.timestamp || (n.timestamp === r.timestamp && n.rid < r.rid)) && cleanText(n.content) === text)) continue;
-
-    let sender = (r.sender_name || env.sender || '').trim();
-    if (r.direction === 'outbound' && (!sender || sender === 'Me')) sender = o.botName || 'Nymeria';
-    if (!sender || looksLikeId(sender)) sender = 'Unknown';
-
-    out.push({
-      id: r.id,
-      source: entry.source,
-      chat: name,
-      sender,
-      time_iso: new Date(r.timestamp).toISOString(),
-      time_israel: israelTime(r.timestamp),
-      text,
-    });
+    if (chatFilter && !got.hit.chat.toLowerCase().includes(chatFilter)) continue;
+    out.push(got.hit);
   }
   return { results: out, total: out.length };
+}
+
+// ── conversation around a hit ──────────────────────────────────────────────
+export interface ConversationInput { id: string; before?: number; after?: number }
+export type ConvHit = Hit & { is_hit: boolean };
+
+function clampCount(v: any): number {
+  if (v === undefined || v === null || v === '') return CONV_DEFAULT;
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n)) return CONV_DEFAULT;
+  return Math.max(0, Math.min(n, CONV_MAX));
+}
+
+/**
+ * Messages around a search hit, oldest first, same fields as search + is_hit.
+ * Returns null (→ 404) when the id is unknown OR the row would never appear in search (chat not on the
+ * allowlist, private, DM, deleted, sub-agent, ...). Both cases look identical to the caller on purpose.
+ */
+export function runMarkoConversation(o: MarkoSearchOptions, input: ConversationInput): { results: ConvHit[]; total: number } | null {
+  const ctx = buildContext(o);
+  if (!ctx) return null;
+  const before = clampCount(input.before);
+  const after = clampCount(input.after);
+
+  const hitRow = ctx.db.prepare(`SELECT ${ROW_COLS} FROM messages m WHERE m.id = ? LIMIT 1`).get(input.id) as any;
+  if (!hitRow) return null;
+  const centre = rowToHit(o, ctx, hitRow);
+  if (!centre) return null;
+  const chatId = centre.chatId;
+
+  // Same chat = stored chat id, the hit's own (legacy session) chat id, or legacy rows whose envelope names this chat.
+  const chatIds = [...new Set([chatId, hitRow.chat_id])];
+  const scope = `(m.chat_id IN (${chatIds.map(() => '?').join(',')})` +
+    (ctx.allowed.get(chatId)!.source === 'whatsapp' ? ` OR (m.chat_id GLOB ${LEGACY_GLOB} AND m.content LIKE ?)` : '') + ')';
+  const scopeParams: any[] = [...chatIds];
+  if (ctx.allowed.get(chatId)!.source === 'whatsapp') scopeParams.push(`%"${chatId}"%`);
+  const sessionSql = ` AND (m.session_key IS NULL OR (m.session_key NOT LIKE 'agent:%:subagent:%' AND m.session_key NOT LIKE '%:cron:%'))`;
+
+  const BATCH = 100;
+  const MAX_SCAN = 2000; // rows filtered out (envelopes, dups, NO_REPLY) are skipped; cap the scan
+  const walk = (dir: 'before' | 'after', want: number): Hit[] => {
+    const got: Hit[] = [];
+    if (want === 0) return got;
+    let ts = hitRow.timestamp, rid = hitRow.rid, scanned = 0;
+    const cmp = dir === 'before'
+      ? `(m.timestamp < ? OR (m.timestamp = ? AND m.rowid < ?))`
+      : `(m.timestamp > ? OR (m.timestamp = ? AND m.rowid > ?))`;
+    const order = dir === 'before' ? 'DESC' : 'ASC';
+    const stmt = ctx.db.prepare(
+      `SELECT ${ROW_COLS} FROM messages m WHERE ${scope}${sessionSql} AND ${cmp}
+        ORDER BY m.timestamp ${order}, m.rowid ${order} LIMIT ${BATCH}`
+    );
+    while (got.length < want && scanned < MAX_SCAN) {
+      const rows = stmt.all(...scopeParams, ts, ts, rid) as any[];
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        scanned++;
+        ts = r.timestamp; rid = r.rid;
+        const h = rowToHit(o, ctx, r);
+        if (h && h.chatId === chatId) got.push(h.hit);
+        if (got.length >= want) break;
+      }
+      if (rows.length < BATCH) break;
+    }
+    return got;
+  };
+
+  const older = walk('before', before).reverse();
+  const newer = walk('after', after);
+  const results: ConvHit[] = [
+    ...older.map((h) => ({ ...h, is_hit: false })),
+    { ...centre.hit, is_hit: true },
+    ...newer.map((h) => ({ ...h, is_hit: false })),
+  ];
+  return { results, total: results.length };
 }
 
 // ── HTTP layer ─────────────────────────────────────────────────────────────
@@ -384,11 +517,13 @@ function header(req: IncomingMessage, name: string): string {
   return Array.isArray(v) ? v[0] || '' : v || '';
 }
 
-export function createMarkoSearchHandler(o: MarkoSearchOptions) {
+type Kind = 'search' | 'conversation';
+
+function createHandler(o: MarkoSearchOptions, kind: Kind) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const started = (o.now || Date.now)();
     const thread = header(req, 'x-marko-thread').slice(0, 200);
-    const log: Record<string, any> = { time: new Date(started).toISOString(), thread: thread || null };
+    const log: Record<string, any> = { time: new Date(started).toISOString(), route: kind, thread: thread || null };
     const finish = (status: number, body: any, extra: Record<string, any> = {}) => {
       send(res, status, body);
       logCall(o, { ...log, ...extra, status, ms: (o.now || Date.now)() - started });
@@ -407,6 +542,23 @@ export function createMarkoSearchHandler(o: MarkoSearchOptions) {
       try { raw = await readBody(req); } catch { return finish(413, { error: 'body too large' }); }
       let body: any;
       try { body = raw ? JSON.parse(raw) : {}; } catch { return finish(400, { error: 'invalid JSON' }); }
+
+      if (kind === 'conversation') {
+        const id = typeof body?.id === 'string' ? body.id.trim() : '';
+        Object.assign(log, { id: id.slice(0, 200), before: body?.before, after: body?.after });
+        if (!id) return finish(400, { error: 'id is required' });
+        if (id.length > 200) return finish(404, { error: 'not found' });
+        for (const k of ['before', 'after']) {
+          const v = body?.[k];
+          if (v !== undefined && v !== null && (typeof v !== 'number' || !Number.isFinite(v))) {
+            return finish(400, { error: `${k} must be a number (0-${CONV_MAX})` });
+          }
+        }
+        const result = runMarkoConversation(o, { id, before: body.before, after: body.after });
+        if (!result) return finish(404, { error: 'not found' }, { hits: 0 });
+        return finish(200, result, { hits: result.total });
+      }
+
       const query = typeof body?.query === 'string' ? body.query.trim() : '';
       Object.assign(log, {
         query: query.slice(0, MAX_QUERY_LEN),
@@ -424,7 +576,10 @@ export function createMarkoSearchHandler(o: MarkoSearchOptions) {
       });
       return finish(200, result, { hits: result.total });
     } catch (err) {
-      return finish(500, { error: 'search failed' }, { error: String((err as Error)?.message || err).slice(0, 300) });
+      return finish(500, { error: `${kind} failed` }, { error: String((err as Error)?.message || err).slice(0, 300) });
     }
   };
 }
+
+export function createMarkoSearchHandler(o: MarkoSearchOptions) { return createHandler(o, 'search'); }
+export function createMarkoConversationHandler(o: MarkoSearchOptions) { return createHandler(o, 'conversation'); }

@@ -11,8 +11,8 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "test": "npm run build && node test/test-sync-catchup.js && node test/test-marko-search.js",
-    "test:marko": "npm run build && node test/test-marko-search.js"
+    "test": "npm run build && node test/test-sync-catchup.js && node test/test-marko-search.js && node test/test-marko-conversation.js",
+    "test:marko": "npm run build && node test/test-marko-search.js && node test/test-marko-conversation.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.0.0",

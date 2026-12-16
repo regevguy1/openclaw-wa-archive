@@ -9,7 +9,7 @@ import { runBackfill, setBackfillSenderName } from './backfill';
 import { startTranscriptSync, stopTranscriptSync, setSyncSenderName, DEFAULT_SYNC_INTERVAL_MS } from './sync';
 import { handleLlmOutput } from './costs';
 import { getDb } from './db';
-import { MARKO_SEARCH_PATH, createMarkoSearchHandler, defaultMarkoOptions } from './marko-search';
+import { MARKO_SEARCH_PATH, MARKO_CONVERSATION_PATH, createMarkoSearchHandler, createMarkoConversationHandler, defaultMarkoOptions } from './marko-search';
 
 export function register(api: any) {
   const config = api.getConfig?.() || {};
@@ -125,16 +125,24 @@ export function register(api: any) {
 
   // 5b. Read-only archive search for Marko (Dec 14 2026). Own Bearer auth inside the handler
   // (503 until a token is configured, allowlist file starts empty → zero hits). See src/marko-search.ts.
-  const markoCfg = config.markoSearch || {};
+  // api.getConfig() isn't provided by current OpenClaw; plugin config arrives as api.pluginConfig.
+  const markoCfg = (api as any).pluginConfig?.markoSearch || config.markoSearch || {};
   if (markoCfg.enabled !== false && api.registerHttpRoute) {
-    const handler = createMarkoSearchHandler(defaultMarkoOptions(getDb, { botName: 'Nymeria', ...markoCfg }));
+    const markoOpts = defaultMarkoOptions(getDb, { botName: 'Nymeria', ...markoCfg });
     api.registerHttpRoute({
       path: MARKO_SEARCH_PATH,
       auth: 'plugin',
       match: 'exact',
-      handler,
+      handler: createMarkoSearchHandler(markoOpts),
     });
     console.log(`[wa-archive] HTTP route registered: ${MARKO_SEARCH_PATH}`);
+    api.registerHttpRoute({
+      path: MARKO_CONVERSATION_PATH,
+      auth: 'plugin',
+      match: 'exact',
+      handler: createMarkoConversationHandler(markoOpts),
+    });
+    console.log(`[wa-archive] HTTP route registered: ${MARKO_CONVERSATION_PATH}`);
   }
 
   // 6. Register backfill command

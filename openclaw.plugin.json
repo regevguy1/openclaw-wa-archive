@@ -33,7 +33,7 @@
       },
       "markoSearch": {
         "type": "object",
-        "description": "Read-only POST /plugins/wa-archive/marko/search for Marko. Token from env NYMERIA_ARCHIVE_TOKEN, else tokenFile, else token. No token = 503.",
+        "description": "Read-only POST /plugins/wa-archive/marko/search + /marko/conversation for Marko. Token from env NYMERIA_ARCHIVE_TOKEN, else tokenFile, else token. No token = 503.",
         "properties": {
           "enabled": { "type": "boolean" },
           "tokenEnv": { "type": "string" },
