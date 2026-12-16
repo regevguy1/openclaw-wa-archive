@@ -1,5 +1,14 @@
 import { getDb } from '../db';
 
+// Same normalization as wa_search: Streams rows ('streamsAi'/'mondayStreams', or legacy
+// 'whatsapp' rows with a UUID chat_id) are reported as 'streams'.
+const CH = `CASE
+  WHEN channel IN ('streamsAi','mondayStreams','streams-ai','monday-streams') THEN 'streams'
+  WHEN channel = 'whatsapp' AND chat_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*' THEN 'streams'
+  ELSE channel
+END`;
+const TAG: Record<string, string> = { whatsapp: '[WA]', streams: '[Streams]', slack: '[Slack]' };
+
 interface StatsParams {
   period?: 'today' | 'week' | 'month' | 'all';
   chat?: string;
@@ -11,7 +20,7 @@ export function buildWaStatsTool(allowFrom: string[]) {
   return {
     name: 'wa_stats',
     description:
-      'Get statistics about the WhatsApp message archive. Shows total messages, messages per chat, messages per sender, busiest hours, and inbound/outbound ratio.',
+      'Get statistics about the WhatsApp + Streams message archive. Shows totals per channel, total messages, messages per chat, messages per sender, busiest hours, and inbound/outbound ratio.',
     parameters: {
       type: 'object' as const,
       properties: {
@@ -30,8 +39,8 @@ export function buildWaStatsTool(allowFrom: string[]) {
         },
         channel: {
           type: 'string',
-          enum: ['whatsapp', 'slack'],
-          description: 'Filter by messaging platform. Omit for combined stats.',
+          enum: ['whatsapp', 'streams', 'slack'],
+          description: 'Filter by messaging platform (whatsapp, streams, slack). Omit for combined stats with a per-channel breakdown.',
         },
       },
     },
@@ -67,7 +76,7 @@ function executeStats(params: StatsParams): object {
     bindParams.sender = `%${params.sender}%`;
   }
   if (params.channel) {
-    conditions.push('channel = @channel');
+    conditions.push(`(${CH}) = @channel`);
     bindParams.channel = params.channel;
   }
 
@@ -81,13 +90,17 @@ function executeStats(params: StatsParams): object {
   // Messages per chat (top 10)
   const perChat = db
     .prepare(
-      `SELECT chat_name, chat_id, COUNT(*) AS count
+      `SELECT chat_name, chat_id, ${CH} AS channel, COUNT(*) AS count
        FROM messages ${where}
        GROUP BY chat_id
        ORDER BY count DESC
        LIMIT 10`
     )
-    .all(bindParams) as Array<{ chat_name: string | null; chat_id: string; count: number }>;
+    .all(bindParams) as Array<{ chat_name: string | null; chat_id: string; channel: string; count: number }>;
+
+  const perChannel = db
+    .prepare(`SELECT ${CH} AS channel, COUNT(*) AS count FROM messages ${where} GROUP BY 1 ORDER BY count DESC`)
+    .all(bindParams) as Array<{ channel: string; count: number }>;
 
   // Messages per sender (top 10)
   const perSender = db
@@ -147,8 +160,10 @@ function executeStats(params: StatsParams): object {
   return {
     period,
     total: totalRow.total,
+    by_channel: Object.fromEntries(perChannel.map((c) => [c.channel, c.count])),
     top_chats: perChat.map((c) => ({
-      name: c.chat_name || c.chat_id,
+      name: `${TAG[c.channel] || '[' + c.channel + ']'} ${c.chat_name || c.chat_id}`,
+      channel: c.channel,
       count: c.count,
     })),
     top_senders: perSender.map((s) => ({

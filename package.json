@@ -4,11 +4,15 @@
   "description": "OpenClaw plugin that archives WhatsApp messages with full-text and semantic search",
   "main": "dist/index.js",
   "openclaw": {
-    "extensions": ["./dist/index.js"]
+    "extensions": [
+      "./dist/index.js"
+    ]
   },
   "scripts": {
     "build": "tsc",
-    "dev": "tsc --watch"
+    "dev": "tsc --watch",
+    "test": "npm run build && node test/test-sync-catchup.js && node test/test-marko-search.js && node test/test-marko-conversation.js",
+    "test:marko": "npm run build && node test/test-marko-search.js && node test/test-marko-conversation.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.0.0",

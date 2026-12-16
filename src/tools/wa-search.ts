@@ -13,8 +13,18 @@ interface SearchParams {
   limit?: number;
 }
 
-interface SearchResult {
+// Normalized platform label. Streams has been stored as 'streamsAi' / 'mondayStreams',
+// and before the Nov 15 2026 ingest fix some Streams rows were stored as 'whatsapp'
+// (recognizable by a UUID chat_id). Normalize at read time, no DB rewrite.
+const CHANNEL_EXPR = `CASE
+        WHEN m.channel IN ('streamsAi','mondayStreams','streams-ai','monday-streams') THEN 'streams'
+        WHEN m.channel = 'whatsapp' AND m.chat_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*' THEN 'streams'
+        ELSE m.channel
+      END`;
+
+export interface SearchResult {
   message_id: string;
+  channel: string;
   chat_id: string;
   sender_name: string | null;
   chat_name: string | null;
@@ -29,7 +39,7 @@ export function buildWaSearchTool(allowFrom: string[]) {
   return {
     name: 'wa_search',
     description:
-      'Search the WhatsApp message archive. Supports full-text search, semantic/vector search, or hybrid mode. Can filter by sender, chat, chat type, and date range.',
+      'Search the WhatsApp + Streams message archive. Each result shows its channel (whatsapp / streams / slack) and a [WA]/[Streams] tag. Supports full-text search, semantic/vector search, or hybrid mode. Can filter by sender, chat, chat type, and date range.',
     // NOTE: This tool also archives Slack messages when the slack channel is enabled.
     // Use the "channel" filter to search within a specific platform.
     parameters: {
@@ -54,8 +64,8 @@ export function buildWaSearchTool(allowFrom: string[]) {
         },
         channel: {
           type: 'string',
-          enum: ['whatsapp', 'slack'],
-          description: 'Filter by messaging platform (whatsapp or slack). Omit to search all.',
+          enum: ['whatsapp', 'streams', 'slack'],
+          description: 'Filter by messaging platform (whatsapp, streams or slack). Omit to search all. Every result has a "channel" field.',
         },
         from_date: {
           type: 'string',
@@ -127,14 +137,27 @@ async function executeSearch(params: SearchParams): Promise<object> {
 
   // If hybrid, merge and deduplicate
   if (mode === 'hybrid' && ftsResults.length > 0 && semanticResults.length > 0) {
-    return { results: mergeResults(ftsResults, semanticResults, limit) };
+    const merged = tagChannel(mergeResults(ftsResults, semanticResults, limit));
+    return { results: merged, total: merged.length, by_channel: countByChannel(merged) };
   }
 
-  const results = ftsResults.length > 0 ? ftsResults : semanticResults;
-  return { results, total: results.length, mode: isVecEnabled() ? mode : 'fts' };
+  const results = tagChannel(ftsResults.length > 0 ? ftsResults : semanticResults);
+  return { results, total: results.length, by_channel: countByChannel(results), mode: isVecEnabled() ? mode : 'fts' };
 }
 
-interface FilterOpts {
+const CHANNEL_TAG: Record<string, string> = { whatsapp: '[WA]', streams: '[Streams]', slack: '[Slack]' };
+
+function tagChannel(rows: SearchResult[]): (SearchResult & { channel_tag: string })[] {
+  return rows.map((r) => ({ channel_tag: CHANNEL_TAG[r.channel] || `[${r.channel}]`, ...r }));
+}
+
+function countByChannel(rows: SearchResult[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const r of rows) out[r.channel] = (out[r.channel] || 0) + 1;
+  return out;
+}
+
+export interface FilterOpts {
   sender?: string;
   chat?: string;
   chatType?: string;
@@ -142,6 +165,8 @@ interface FilterOpts {
   fromTs?: number | null;
   toTs?: number | null;
   limit: number;
+  /** KNN depth for semantic search (default = limit). The Marko route asks for 500-1000 and filters after. */
+  k?: number;
 }
 
 function buildWhereClause(opts: FilterOpts): { where: string; params: Record<string, any> } {
@@ -161,7 +186,7 @@ function buildWhereClause(opts: FilterOpts): { where: string; params: Record<str
     params.chatType = opts.chatType;
   }
   if (opts.channel) {
-    conditions.push('m.channel = @channel');
+    conditions.push(`(${CHANNEL_EXPR}) = @channel`);
     params.channel = opts.channel;
   }
   if (opts.fromTs) {
@@ -190,6 +215,7 @@ function searchFts(
   const sql = `
     SELECT
       m.id AS message_id,
+      ${CHANNEL_EXPR} AS channel,
       m.chat_id,
       m.sender_name,
       m.chat_name,
@@ -209,7 +235,7 @@ function searchFts(
   return db.prepare(sql).all({ ...params, ftsQuery, limit: opts.limit }) as SearchResult[];
 }
 
-async function searchSemantic(
+export async function searchSemantic(
   db: any,
   query: string,
   opts: FilterOpts
@@ -223,6 +249,7 @@ async function searchSemantic(
   const sql = `
     SELECT
       m.id AS message_id,
+      ${CHANNEL_EXPR} AS channel,
       m.chat_id,
       m.sender_name,
       m.chat_name,
@@ -233,21 +260,22 @@ async function searchSemantic(
       v.distance AS score
     FROM messages_vec v
     JOIN messages m ON m.rowid = v.message_rowid
-    WHERE v.embedding MATCH @embedding AND k = @limit
+    WHERE v.embedding MATCH @embedding AND k = @k
     ${where}
     ORDER BY v.distance
   `;
 
-  return db.prepare(sql).all({ ...params, embedding: buffer, limit: opts.limit }) as SearchResult[];
+  const k = Math.max(1, Math.min(Math.floor(opts.k || opts.limit), 4096)); // vec0 max k = 4096
+  return db.prepare(sql).all({ ...params, embedding: buffer, k }) as SearchResult[];
 }
 
-function mergeResults(
-  fts: SearchResult[],
-  semantic: SearchResult[],
+export function mergeResults<T extends { message_id: string }>(
+  fts: T[],
+  semantic: T[],
   limit: number
-): SearchResult[] {
+): T[] {
   const seen = new Set<string>();
-  const merged: SearchResult[] = [];
+  const merged: T[] = [];
 
   // Interleave results, prioritizing FTS matches that also appear in semantic
   const semanticIds = new Set(semantic.map((r) => r.message_id));
