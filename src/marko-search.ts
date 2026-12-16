@@ -143,7 +143,7 @@ export function tokenMatches(presented: string, expected: string): boolean {
 // ── allowlist / denylist ───────────────────────────────────────────────────
 export interface AllowEntry { source: 'whatsapp' | 'streams'; id: string; name?: string; force?: boolean }
 export type AccessMode = 'allowlist' | 'denylist';
-export interface AccessConfig { mode: AccessMode; chats: AllowEntry[]; deny: string[] }
+export interface AccessConfig { mode: AccessMode; chats: AllowEntry[]; deny: string[]; unblock: string[] }
 
 function toEntry(e: any): AllowEntry | null {
   if (!e || typeof e.id !== 'string') return null;
@@ -171,8 +171,16 @@ export function loadAccessConfig(p?: string): AccessConfig | null {
     const id = typeof d === 'string' ? d : d?.id;
     if (typeof id === 'string' && id.trim()) deny.push(id.trim());
   }
+  // unblock: ids an owner explicitly opened (Guy, Dec 16 2026). Overrides ONLY the built-in / private-groups.md /
+  // exclusions.json denylist, never the file's own deny array. Only WA group / stream ids count.
+  const unblock: string[] = [];
+  const rawUnblock: any[] = !Array.isArray(j) && Array.isArray(j.unblock) ? j.unblock : [];
+  for (const u of rawUnblock) {
+    const id = (typeof u === 'string' ? u : u?.id);
+    if (typeof id === 'string' && (WA_GROUP_RE.test(id.trim()) || STREAM_ID_RE.test(id.trim()))) unblock.push(id.trim());
+  }
   const mode: AccessMode = !Array.isArray(j) && j.mode === 'denylist' ? 'denylist' : 'allowlist';
-  return { mode, chats, deny };
+  return { mode, chats, deny, unblock };
 }
 
 export function loadAllowlist(p?: string): AllowEntry[] {
@@ -371,6 +379,7 @@ function buildContext(o: MarkoSearchOptions): Ctx | null {
   if (!cfg) return null;
   if (cfg.mode === 'allowlist' && cfg.chats.length === 0) return null;
   const deny = loadDenylist(o);
+  for (const id of cfg.unblock) deny.delete(id);
   for (const id of cfg.deny) deny.add(id);
   const deleted = loadDeletedIds(o.deletedIdsPath);
 

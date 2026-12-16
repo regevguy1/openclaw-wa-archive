@@ -368,6 +368,14 @@ const texts = (r) => r.body.results.map((h) => h.text).sort();
     assert.deepStrictEqual(await ids(), [], 'without force the test chat stays out');
     console.log('ok - force: skips test-name filter only; denylist (built-in + deny array) still wins; chats names used in denylist mode');
 
+    // unblock: an owner opened a built-in/private group; the file's own deny array still wins; unsure stays blocked
+    setCfg({ mode: 'denylist', deny: [STREAM_DENY], unblock: [PRIV, STREAM_DENY, DM, 'junk'] });
+    got = await ids();
+    assert.deepStrictEqual(got, ['dl-na', 'dl-priv', 'dl-s2'], `unblock hits: ${got}`);
+    setCfg({ chats: [{ id: WORK }], unblock: [PRIV] });
+    assert.deepStrictEqual(await ids(), [], 'unblock never adds a chat in allowlist mode by itself');
+    console.log('ok - unblock: opens built-in/private groups only; deny array, unsure bucket and DMs still win');
+
     // conversation endpoint follows the same mode
     setCfg({ mode: 'denylist', deny: [STREAM_DENY] });
     assert.ok(ms.runMarkoConversation(opts, { id: 'dl-s2' }), 'conversation works on an unlisted stream');
