@@ -275,6 +275,7 @@ const HEB_LABELLED_RE = /((?:סיסמה|סיסמא|טוקן)\s*[:=]\s*)([^\s"'`,
 const BLOB_RE = /(?<![A-Za-z0-9_\-\/.?&=%])(?=[A-Za-z0-9_\-+=]*[A-Z])(?=[A-Za-z0-9_\-+=]*[a-z])(?=[A-Za-z0-9_\-+=]*\d)[A-Za-z0-9_\-+=]{40,}(?![A-Za-z0-9_\-\/.])/g;
 
 const JID_RE = /\b\d{6,}@(?:s\.whatsapp\.net|lid|c\.us)\b/g;
+const MENTION_RE = /(^|[^\w.@])@\+?\d{8,22}(?!\d)/gm;
 const PHONE_CAND_RE = /(?<![\w.\/#=:-])(\+|00)?\(?\d[\d \-().\u00a0]{6,20}\d(?![\w\/])/g;
 
 function isPhone(raw: string): boolean {
@@ -302,6 +303,9 @@ export function redactText(text: string): string {
   t = t.replace(HEB_LABELLED_RE, (_m, label: string) => `${label}${R}`);
   t = t.replace(BLOB_RE, R);
   t = t.replace(JID_RE, R);
+  // WhatsApp @mentions: "@<lid or phone>" anywhere, incl. the very start of a message (Mike, Dec 16 2026).
+  // Lids (14-15 digits) don't look like phones, so isPhone() let them through.
+  t = t.replace(MENTION_RE, (_m, pre: string) => `${pre}${R}`);
   t = t.replace(PHONE_CAND_RE, (m) => (isPhone(m) ? R : m));
   t = t.replace(/@\[redacted\]/g, R);
   return t;
