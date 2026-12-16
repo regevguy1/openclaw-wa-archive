@@ -22,7 +22,7 @@ const CHANNEL_EXPR = `CASE
         ELSE m.channel
       END`;
 
-interface SearchResult {
+export interface SearchResult {
   message_id: string;
   channel: string;
   chat_id: string;
@@ -157,7 +157,7 @@ function countByChannel(rows: SearchResult[]): Record<string, number> {
   return out;
 }
 
-interface FilterOpts {
+export interface FilterOpts {
   sender?: string;
   chat?: string;
   chatType?: string;
@@ -165,6 +165,8 @@ interface FilterOpts {
   fromTs?: number | null;
   toTs?: number | null;
   limit: number;
+  /** KNN depth for semantic search (default = limit). The Marko route asks for 500-1000 and filters after. */
+  k?: number;
 }
 
 function buildWhereClause(opts: FilterOpts): { where: string; params: Record<string, any> } {
@@ -233,7 +235,7 @@ function searchFts(
   return db.prepare(sql).all({ ...params, ftsQuery, limit: opts.limit }) as SearchResult[];
 }
 
-async function searchSemantic(
+export async function searchSemantic(
   db: any,
   query: string,
   opts: FilterOpts
@@ -258,21 +260,22 @@ async function searchSemantic(
       v.distance AS score
     FROM messages_vec v
     JOIN messages m ON m.rowid = v.message_rowid
-    WHERE v.embedding MATCH @embedding AND k = @limit
+    WHERE v.embedding MATCH @embedding AND k = @k
     ${where}
     ORDER BY v.distance
   `;
 
-  return db.prepare(sql).all({ ...params, embedding: buffer, limit: opts.limit }) as SearchResult[];
+  const k = Math.max(1, Math.min(Math.floor(opts.k || opts.limit), 4096)); // vec0 max k = 4096
+  return db.prepare(sql).all({ ...params, embedding: buffer, k }) as SearchResult[];
 }
 
-function mergeResults(
-  fts: SearchResult[],
-  semantic: SearchResult[],
+export function mergeResults<T extends { message_id: string }>(
+  fts: T[],
+  semantic: T[],
   limit: number
-): SearchResult[] {
+): T[] {
   const seen = new Set<string>();
-  const merged: SearchResult[] = [];
+  const merged: T[] = [];
 
   // Interleave results, prioritizing FTS matches that also appear in semantic
   const semanticIds = new Set(semantic.map((r) => r.message_id));

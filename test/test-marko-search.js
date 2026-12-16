@@ -92,7 +92,10 @@ const opts = {
   getDb: () => d, tokenEnv: 'MARKO_TEST_TOKEN_ENV', tokenFile: files.tokenFile,
   allowlistPath: files.allow, deletedIdsPath: files.deleted, privateGroupsMdPath: files.privMd, exclusionsPath: files.excl,
   waGroupNamesPath: files.names, streamsAccessPath: files.streams, logPath: files.log, botName: 'Nymeria',
+  // Meaning search is faked (no OpenAI call in tests). null = unavailable → word hits only.
+  semantic: async (q, k) => { semCalls.push({ q, k }); return fakeSemantic ? fakeSemantic(q) : null; },
 };
+let fakeSemantic = null; const semCalls = [];
 const handler = ms.createMarkoSearchHandler(opts);
 const server = http.createServer((req, res) => { handler(req, res); });
 
@@ -185,7 +188,7 @@ const texts = (r) => r.body.results.map((h) => h.text).sort();
     assert.ok(h.chat && !/@g\.us|^\+?\d{6,}$|^[0-9a-f]{8}-/.test(h.chat), `raw id as chat: ${h.chat}`);
     assert.ok(!JSON.stringify(h).includes('@g.us'), 'no WA ids in hit');
     assert.ok(!JSON.stringify(h).includes(STREAM), 'no stream ids in hit');
-    assert.deepStrictEqual(Object.keys(h).sort(), ['chat', 'id', 'sender', 'source', 'text', 'time_iso', 'time_israel']);
+    assert.deepStrictEqual(Object.keys(h).sort(), ['chat', 'id', 'match', 'sender', 'source', 'text', 'time_iso', 'time_israel']);
   }
   const by = (t) => r.body.results.find((h) => h.text === t);
   assert.strictEqual(by('zebra budget approved').chat, 'Agentic Work', 'NULL chat_name filled from the same chat');
@@ -225,6 +228,82 @@ const texts = (r) => r.body.results.map((h) => h.text).sort();
   r = await call({ query: 'zebra OR NEAR( "x' }, auth);
   assert.strictEqual(r.status, 200);
   console.log('ok - chat/date/limit filters, FTS input sanitized');
+
+  // ── meaning search (hybrid) ──
+  fs.writeFileSync(files.deleted, JSON.stringify({ ids: [] }));
+  add({ chat: WORK, id: 'sem-1', content: 'we agreed to store credentials in a vault', ts: T0 + 900000 });
+  add({ chat: PRIV, id: 'sem-priv', name: 'Re-branding Marketing', content: 'vault for the new logo', ts: T0 + 901000 });
+  add({ chat: NOTALLOWED, id: 'sem-na', name: 'Other', content: 'vault elsewhere', ts: T0 + 902000 });
+  add({ chat: DM, id: 'sem-dm', type: 'direct', content: 'my vault', ts: T0 + 903000 });
+  // neighbours: mostly in chats that aren't allowed, the allowed one deep down the list, plus a word hit
+  fakeSemantic = () => ['sem-priv', 'sem-na', 'sem-dm', 'missing-id', 'sem-1', 'keep-1'];
+  r = await call({ query: 'password manager for the token' }, auth);
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(r.body.results.map((h) => h.id), ['sem-1', 'keep-1'], 'only allowed meaning hits survive, in distance order, no word check');
+  assert.ok(r.body.results.every((h) => h.match === 'meaning'));
+  assert.strictEqual(r.body.mode, 'hybrid');
+  assert.strictEqual(semCalls[semCalls.length - 1].k, 1000, 'asks messages_vec for 1000 neighbours');
+  r = await call({ query: 'zebra budget', limit: 50 }, auth);
+  const kb = r.body.results.find((h) => h.id === 'keep-1');
+  assert.strictEqual(kb.match, 'both', 'word + meaning → both, ranked first');
+  assert.strictEqual(r.body.results[0].id, 'keep-1');
+  assert.ok(r.body.results.some((h) => h.id === 'sem-1' && h.match === 'meaning'));
+  r = await call({ query: 'zebra budget', mode: 'fts' }, auth);
+  assert.ok(r.body.results.every((h) => h.match === 'word'));
+  r = await call({ query: 'zebra budget', mode: 'semantic' }, auth);
+  assert.deepStrictEqual(r.body.results.map((h) => h.id).sort(), ['keep-1', 'sem-1']);
+  r = await call({ query: 'x', mode: 'magic' }, auth);
+  assert.strictEqual(r.status, 400);
+  r = await call({ query: 'vault', chat: 'nothing like this' }, auth);
+  assert.strictEqual(r.body.total, 0, 'chat filter applies to meaning hits');
+  r = await call({ query: 'vault', to_date: new Date(T0).toISOString(), mode: 'semantic' }, auth);
+  assert.strictEqual(r.body.total, 0, 'date filter applies to meaning hits');
+  fakeSemantic = () => { throw new Error('boom'); };
+  r = await call({ query: 'zebra budget' }, auth);
+  assert.strictEqual(r.status, 200);
+  assert.ok(r.body.total >= 1 && /unavailable/.test(r.body.note), 'meaning failure → word hits + note');
+  fakeSemantic = null;
+  console.log('ok - hybrid: meaning hits via semantic k=1000, filtered by rowToHit, no word check, merged both>word>meaning');
+
+  // ── redaction ──
+  const red = ms.redactText;
+  // Fake secrets are glued together at runtime so secret scanners don't flag this test file.
+  const J = (...a) => a.join('');
+  const cases = [
+    ['call me on +972 54-123-4567 tomorrow', 'call me on [redacted] tomorrow'],
+    ['his number 054-1234567', 'his number [redacted]'],
+    ['0541234567 or 972541234567', '[redacted] or [redacted]'],
+    ['US desk (212) 555-1234', 'US desk [redacted]'],
+    ['UK 447554112498 and +44 7554 112498', 'UK [redacted] and [redacted]'],
+    ['tag @972527502700 please', 'tag [redacted] please'],
+    ['jid 972541234567@s.whatsapp.net', 'jid [redacted]'],
+    [J('key s', 'k-proj-', 'FAKEfakeFAKEfake', '0000EXAMPLE'), 'key [redacted]'],
+    [J('token gh', 'p_', 'FAKEfakeFAKEfakeFAKEfake', '0000EXAMPLE'), 'token [redacted]'],
+    [J('pass', 'word: ', 'Fake', 'Pass1'), 'password: [redacted]'],
+    [J('api', '_key=', 'fake', '0000'), 'api_key=[redacted]'],
+    [J('Authorization: Bearer ', 'fake.', 'not-real_', '000000'), 'Authorization: Bearer [redacted]'],
+    [J('db postgres', 'ql://', 'user:', 'fake', '@host.example/db'), 'db [redacted]'],
+    [J('סיסמה: ', 'Fake', '1234'), 'סיסמה: [redacted]'],
+    [J('xo', 'xb-', '0000000000-', 'fakefakefake'), '[redacted]'],
+    [J('jwt ', 'ey', 'JFAKEfake00', '.', 'ey', 'JFAKEfake00', '.', 'FAKEfakeFAKE00'), 'jwt [redacted]'],
+  ];
+  for (const [a, b] of cases) assert.strictEqual(red(a), b, `redact: ${a}`);
+  const keep = [
+    'campaign 120212345678901234 spent $1,234.56 on 2026-12-16',
+    'commit e17f394 and 2ec3625fa9b1c4d3e2f1a0b9c8d7e6f5a4b3c2d1',
+    'id 88a0d7c5-c6af-463d-81b8-2195abcd3aca at 14:17, 16.12.2026',
+    'the password manager is LastPass; reset the token tomorrow',
+    'CPA 45.2, CTR 1.8%, 12,345 clicks, account 9441310809',
+    'Main (9441310809) and dapulse (7645779471)',
+    'Mark-Compact 7979.2 (8100.1) -> 8017.4 MB',
+    'The token is stored in Keychain; the token is never logged',
+    'see memory/projects/blog-decline-2026-11/raw_pagequery_P3M.json (52MB)',
+  ];
+  for (const k of keep) assert.strictEqual(red(k), k, `kept: ${k}`);
+  add({ chat: WORK, id: 'red-1', content: J('zebra contact +972 54-765-4321, pass', 'word: ', 'Fake', 'Pass1'), ts: T0 + 950000 });
+  r = await call({ query: 'zebra contact' }, auth);
+  assert.strictEqual(r.body.results[0].text, 'zebra contact [redacted], password: [redacted]');
+  console.log('ok - phones, jids and secrets → [redacted] in returned text; ids, dates, metrics, hex SHAs kept');
 
   // ── log ──
   const lines = fs.readFileSync(files.log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));

@@ -21,12 +21,19 @@
  *    can't be read from the message envelope, Streams rows with deleted:true, duplicate sends
  *    (same chat + same text within 60s, the earliest copy is kept), manual delete list.
  *  - A hit must carry a chat NAME. Raw chat ids are never returned; unknown name → row dropped.
+ *  - Message text: phone numbers and secrets (API keys, tokens, passwords, DB URLs) → [redacted] (Mike, Dec 16 2026).
+ *  - Search is hybrid (Mike, Dec 16 2026): word hits (FTS, every word must be in the visible text) + meaning
+ *    hits (wa_search's searchSemantic on messages_vec, asked for SEMANTIC_K neighbours because most top
+ *    neighbours sit in chats that aren't allowed; every one still goes through rowToHit). Merged with
+ *    wa_search's mergeResults (both > word > meaning). body.mode = 'hybrid' (default) | 'fts' | 'semantic'.
  *  - The token is never logged. Every call (incl. rejected ones) is logged as one JSON line.
  */
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { IncomingMessage, ServerResponse } from 'http';
+import { isVecEnabled } from './db';
+import { searchSemantic, mergeResults } from './tools/wa-search';
 
 export const MARKO_SEARCH_PATH = '/plugins/wa-archive/marko/search';
 export const MARKO_CONVERSATION_PATH = '/plugins/wa-archive/marko/conversation';
@@ -37,6 +44,7 @@ const MAX_BODY = 16 * 1024;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
 const MAX_QUERY_LEN = 500;
+const SEMANTIC_K = 1000;
 
 const HOME = process.env.HOME || '';
 const WS = path.join(HOME, '.openclaw', 'workspace');
@@ -73,6 +81,11 @@ export interface MarkoSearchOptions {
   botName?: string;
   /** For tests. */
   now?: () => number;
+  /**
+   * Meaning search: returns archive message ids, nearest first. Default = wa_search's searchSemantic with
+   * k = SEMANTIC_K (null when sqlite-vec / the embeddings key is unavailable). Tests inject a fake.
+   */
+  semantic?: (query: string, k: number, fromTs: number | null, toTs: number | null) => Promise<string[] | null>;
 }
 
 export function defaultMarkoOptions(getDb: () => any, cfg: any = {}): MarkoSearchOptions {
@@ -236,6 +249,64 @@ export function displaySender(raw: string | null | undefined, direction: string 
   return s;
 }
 
+// ── redaction of message text (Mike, Dec 16 2026) ─────────────────────────
+const R = '[redacted]';
+const SECRET_PATTERNS: RegExp[] = [
+  /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?):\/\/[^\s:@\/]+:[^\s@\/]+@[^\s"'<>]+/gi, // DB URLs with user:pass
+  /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}/g,          // OpenAI / Anthropic / Stripe
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bglpat-[A-Za-z0-9_\-]{16,}/g,
+  /\bxox[abposr]-[A-Za-z0-9\-]{10,}/g,                              // Slack
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,                                 // AWS key id
+  /\bAIza[0-9A-Za-z_\-]{30,}/g,                                     // Google API key
+  /\bya29\.[0-9A-Za-z_\-]{20,}/g,                                   // Google OAuth access token
+  /\b1\/\/0[0-9A-Za-z_\-]{30,}/g,                                   // Google refresh token
+  /\b(?:npg|mdp|jbky|shpat|rk_live|pk_live|whsec|EAA[A-Za-z]{1,4})[_.]?[A-Za-z0-9]{16,}/g, // Neon, md.page, Ahrefs MCP, Meta, ...
+  /\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}/g, // JWT
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+];
+// "password: x", "api_key=x", "token - x", "Bearer x", "סיסמה: x" → keep the label, hide the value.
+const LABELLED_SECRET_RE =
+  /\b((?:api[_\- ]?key|apikey|secret(?:[_\- ]?key)?|client[_\- ]?secret|access[_\- ]?token|refresh[_\- ]?token|auth[_\- ]?token|token|password|passwd|pwd|passcode|pin|otp|totp(?:[_\- ]?seed)?)["']?\s*(?:[:=]|=>)\s*["']?)([^\s"'`,;]{4,})/gi;
+const BEARER_RE = /\b(Bearer\s+)([A-Za-z0-9_\-.~+\/=]{12,})/g;
+const HEB_LABELLED_RE = /((?:סיסמה|סיסמא|טוקן)\s*[:=]\s*)([^\s"'`,;]{4,})/g;
+// Long mixed-case base64-ish blobs (40+ chars with upper, lower and digits). Lowercase hex (git SHAs) and UUIDs survive.
+// No "/" in the class, so file paths (memory/projects/x_P3M.json) survive.
+const BLOB_RE = /(?<![A-Za-z0-9_\-\/.?&=%])(?=[A-Za-z0-9_\-+=]*[A-Z])(?=[A-Za-z0-9_\-+=]*[a-z])(?=[A-Za-z0-9_\-+=]*\d)[A-Za-z0-9_\-+=]{40,}(?![A-Za-z0-9_\-\/.])/g;
+
+const JID_RE = /\b\d{6,}@(?:s\.whatsapp\.net|lid|c\.us)\b/g;
+const PHONE_CAND_RE = /(?<![\w.\/#=:-])(\+|00)?\(?\d[\d \-().\u00a0]{6,20}\d(?![\w\/])/g;
+
+function isPhone(raw: string): boolean {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 9 || digits.length > 15) return false;
+  if (/^\d{4}[-.\/]\d{1,2}[-.\/]\d{1,2}/.test(raw.trim())) return false;      // dates 2026-12-16
+  if (/^\d{1,2}[.\/]\d{1,2}[.\/]\d{2,4}/.test(raw.trim())) return false;      // 16.12.2026
+  const t = raw.trim();
+  if (t.startsWith('+') || t.startsWith('00')) return true;                    // international
+  if (/^972\d{8,9}$/.test(digits)) return true;                                // Israel without +
+  if (/^0(?:5\d|[2-4]|[89]|7\d)\d{7}$/.test(digits)) return true;              // Israel local 05x / 0x / 07x
+  if (/^44\d{10}$/.test(digits)) return true;                                  // UK without +
+  if (/^(?:\(\d{3}\) ?|\d{3}-)\d{3}-\d{4}$/.test(t)) return true;              // US (212) 555-1234 / 212-555-1234
+
+  return false; // bare digit runs (campaign / ad / account ids) stay
+}
+
+/** Mask phone numbers and secrets in message text. */
+export function redactText(text: string): string {
+  if (!text) return text;
+  let t = text;
+  for (const re of SECRET_PATTERNS) t = t.replace(re, R);
+  t = t.replace(LABELLED_SECRET_RE, (m, label: string, val: string) => (val === R || /^(manager|reset|policy|protected|required|expired|is|was|the|for|a|an)$/i.test(val) ? m : `${label}${R}`));
+  t = t.replace(BEARER_RE, (_m, label: string) => `${label}${R}`);
+  t = t.replace(HEB_LABELLED_RE, (_m, label: string) => `${label}${R}`);
+  t = t.replace(BLOB_RE, R);
+  t = t.replace(JID_RE, R);
+  t = t.replace(PHONE_CAND_RE, (m) => (isPhone(m) ? R : m));
+  t = t.replace(/@\[redacted\]/g, R);
+  return t;
+}
+
 // ── core search (pure, testable) ───────────────────────────────────────────
 export interface Hit {
   id: string;
@@ -245,9 +316,12 @@ export interface Hit {
   time_iso: string;
   time_israel: string;
   text: string;
+  /** Search only: 'word' (all words found), 'meaning' (semantic neighbour), 'both'. */
+  match?: 'word' | 'meaning' | 'both';
 }
 
-export interface SearchInput { query: string; limit?: number; from_date?: string; to_date?: string; chat?: string }
+export type SearchMode = 'hybrid' | 'fts' | 'semantic';
+export interface SearchInput { query: string; limit?: number; from_date?: string; to_date?: string; chat?: string; mode?: SearchMode }
 
 interface Ctx {
   db: any;
@@ -317,6 +391,7 @@ function rowToHit(o: MarkoSearchOptions, ctx: Ctx, r: any): { hit: Hit; chatId: 
   const text = cleanText(r.content);
   if (!text) return null;
   if (/^\[cron:[0-9a-f-]+/i.test(text)) return null; // cron prompt turns, not chat messages
+  const shown = redactText(text);
 
   // Real chat id: stored one, or the envelope's for legacy session-UUID rows.
   let chatId: string = r.chat_id;
@@ -349,7 +424,7 @@ function rowToHit(o: MarkoSearchOptions, ctx: Ctx, r: any): { hit: Hit; chatId: 
       sender: displaySender(r.sender_name || env.sender, r.direction, o.botName || 'Nymeria'),
       time_iso: new Date(r.timestamp).toISOString(),
       time_israel: israelTime(r.timestamp),
-      text,
+      text: shown,
     },
   };
 }
@@ -358,7 +433,13 @@ const ROW_COLS = `m.rowid AS rid, m.id, m.chat_id, m.chat_name, m.chat_type, m.s
             m.direction, m.channel, m.session_key, m.metadata`;
 const LEGACY_GLOB = `'[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*'`;
 
-export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { results: Hit[]; total: number; note?: string } {
+async function defaultSemantic(o: MarkoSearchOptions, query: string, k: number, fromTs: number | null, toTs: number | null): Promise<string[] | null> {
+  if (!isVecEnabled()) return null;
+  const rows = await searchSemantic(o.getDb(), query, { limit: k, k, fromTs, toTs });
+  return rows.map((r) => r.message_id);
+}
+
+export async function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): Promise<{ results: Hit[]; total: number; mode?: SearchMode; note?: string }> {
   const ctx = buildContext(o);
   if (!ctx) return { results: [], total: 0, note: 'no chats on the allowlist' };
   const { db, allowed } = ctx;
@@ -366,46 +447,95 @@ export function runMarkoSearch(o: MarkoSearchOptions, input: SearchInput): { res
   const waIds = ids.filter((id) => allowed.get(id)!.source === 'whatsapp');
 
   const limit = Math.max(1, Math.min(Number(input.limit) || DEFAULT_LIMIT, MAX_LIMIT));
+  const mode: SearchMode = input.mode === 'fts' || input.mode === 'semantic' ? input.mode : 'hybrid';
   const { fts, terms } = toFtsQuery(input.query);
   if (!fts) return { results: [], total: 0, note: 'empty query' };
 
   const fromTs = parseDateInput(input.from_date);
   const toTs = parseDateInput(input.to_date);
-  const params: any[] = [fts];
-  let where = '';
-  // Direct chat match, OR legacy session-UUID rows whose envelope names an allowed WA group.
-  const inPh = ids.map(() => '?').join(',');
-  const legacy = waIds.map(() => `m.content LIKE ?`).join(' OR ');
-  where += ` AND (m.chat_id IN (${inPh})${legacy ? ` OR (m.chat_id GLOB ${LEGACY_GLOB} AND (${legacy}))` : ''})`;
-  params.push(...ids, ...waIds.map((id) => `%"${id}"%`));
-  // DMs: structurally impossible. The allowlist only accepts @g.us group ids and Streams stream ids, so a
-  // phone/@lid/@s.whatsapp.net chat can never match. (chat_type is NOT trusted: some group rows are
-  // mislabeled 'direct' by the sub-agent importer path, and those are dropped by the session filter.)
-  where += ` AND (m.session_key IS NULL OR (m.session_key NOT LIKE 'agent:%:subagent:%' AND m.session_key NOT LIKE '%:cron:%'))`;
-  if (typeof fromTs === 'number') { where += ' AND m.timestamp >= ?'; params.push(fromTs); }
-  if (typeof toTs === 'number') { where += ' AND m.timestamp <= ?'; params.push(toTs); }
-
-  const over = Math.min(limit * 10, 1000);
-  const rows = db.prepare(
-    `SELECT ${ROW_COLS}
-       FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
-      WHERE messages_fts MATCH ? ${where}
-      ORDER BY rank LIMIT ${over}`
-  ).all(...params) as any[];
-
+  const fromN = typeof fromTs === 'number' ? fromTs : null;
+  const toN = typeof toTs === 'number' ? toTs : null;
   const chatFilter = typeof input.chat === 'string' && input.chat.trim() ? input.chat.trim().toLowerCase() : null;
+  const passesChat = (h: Hit) => !chatFilter || h.chat.toLowerCase().includes(chatFilter);
 
-  const out: Hit[] = [];
-  for (const r of rows) {
-    if (out.length >= limit) break;
-    const got = rowToHit(o, ctx, r);
-    if (!got) continue;
-    const low = got.hit.text.toLowerCase();
-    if (!terms.every((t) => low.includes(t))) continue; // matched only inside envelope/sender metadata
-    if (chatFilter && !got.hit.chat.toLowerCase().includes(chatFilter)) continue;
-    out.push(got.hit);
+  // ── word hits (FTS) ──
+  type Tagged = { message_id: string; hit: Hit };
+  const word: Tagged[] = [];
+  if (mode !== 'semantic') {
+    const params: any[] = [fts];
+    let where = '';
+    // Direct chat match, OR legacy session-UUID rows whose envelope names an allowed WA group.
+    const inPh = ids.map(() => '?').join(',');
+    const legacy = waIds.map(() => `m.content LIKE ?`).join(' OR ');
+    where += ` AND (m.chat_id IN (${inPh})${legacy ? ` OR (m.chat_id GLOB ${LEGACY_GLOB} AND (${legacy}))` : ''})`;
+    params.push(...ids, ...waIds.map((id) => `%"${id}"%`));
+    // DMs: structurally impossible. The allowlist only accepts @g.us group ids and Streams stream ids, so a
+    // phone/@lid/@s.whatsapp.net chat can never match. (chat_type is NOT trusted: some group rows are
+    // mislabeled 'direct' by the sub-agent importer path, and those are dropped by the session filter.)
+    where += ` AND (m.session_key IS NULL OR (m.session_key NOT LIKE 'agent:%:subagent:%' AND m.session_key NOT LIKE '%:cron:%'))`;
+    if (fromN !== null) { where += ' AND m.timestamp >= ?'; params.push(fromN); }
+    if (toN !== null) { where += ' AND m.timestamp <= ?'; params.push(toN); }
+
+    const over = Math.min(limit * 10, 1000);
+    const rows = db.prepare(
+      `SELECT ${ROW_COLS}
+         FROM messages_fts f JOIN messages m ON m.rowid = f.rowid
+        WHERE messages_fts MATCH ? ${where}
+        ORDER BY rank LIMIT ${over}`
+    ).all(...params) as any[];
+    for (const r of rows) {
+      if (word.length >= limit) break;
+      const got = rowToHit(o, ctx, r);
+      if (!got) continue;
+      const low = got.hit.text.toLowerCase();
+      if (!terms.every((t) => low.includes(t))) continue; // matched only inside envelope/sender metadata
+      if (!passesChat(got.hit)) continue;
+      word.push({ message_id: r.id, hit: got.hit });
+    }
   }
-  return { results: out, total: out.length };
+
+  // ── meaning hits (wa_search's searchSemantic, then the same per-row safety) ──
+  // No "every word must appear" check here: a meaning hit usually doesn't contain the query words.
+  const meaning: Tagged[] = [];
+  let semanticNote: string | undefined;
+  if (mode !== 'fts') {
+    let nearIds: string[] | null = null;
+    try {
+      nearIds = await (o.semantic ? o.semantic(input.query, SEMANTIC_K, fromN, toN) : defaultSemantic(o, input.query, SEMANTIC_K, fromN, toN));
+    } catch {
+      nearIds = null;
+    }
+    if (nearIds === null) semanticNote = 'meaning search unavailable, word hits only';
+    else if (nearIds.length) {
+      const byId = new Map<string, any>();
+      for (let i = 0; i < nearIds.length; i += 400) {
+        const chunk = nearIds.slice(i, i + 400);
+        const rs = db.prepare(`SELECT ${ROW_COLS} FROM messages m WHERE m.id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as any[];
+        for (const r of rs) byId.set(r.id, r);
+      }
+      for (const id of nearIds) {
+        if (meaning.length >= limit) break;
+        const r = byId.get(id);
+        if (!r) continue;
+        if (fromN !== null && r.timestamp < fromN) continue;
+        if (toN !== null && r.timestamp > toN) continue;
+        const got = rowToHit(o, ctx, r);
+        if (!got || !passesChat(got.hit)) continue;
+        meaning.push({ message_id: r.id, hit: got.hit });
+      }
+    }
+  }
+
+  const wordIds = new Set(word.map((w) => w.message_id));
+  const meaningIds = new Set(meaning.map((w) => w.message_id));
+  const merged = mergeResults(word, meaning, limit);
+  const results = merged.map(({ message_id, hit }) => ({
+    ...hit,
+    match: (wordIds.has(message_id) && meaningIds.has(message_id) ? 'both' : wordIds.has(message_id) ? 'word' : 'meaning') as Hit['match'],
+  }));
+  const out: { results: Hit[]; total: number; mode: SearchMode; note?: string } = { results, total: results.length, mode };
+  if (semanticNote) out.note = semanticNote;
+  return out;
 }
 
 // ── conversation around a hit ──────────────────────────────────────────────
@@ -571,10 +701,14 @@ function createHandler(o: MarkoSearchOptions, kind: Kind) {
         return finish(400, { error: 'from_date / to_date must be ISO 8601' });
       }
 
-      const result = runMarkoSearch(o, {
-        query, limit: body.limit, from_date: body.from_date, to_date: body.to_date, chat: body.chat,
+      const mode = body?.mode;
+      if (mode !== undefined && mode !== 'hybrid' && mode !== 'fts' && mode !== 'semantic') {
+        return finish(400, { error: "mode must be 'hybrid', 'fts' or 'semantic'" });
+      }
+      const result = await runMarkoSearch(o, {
+        query, limit: body.limit, from_date: body.from_date, to_date: body.to_date, chat: body.chat, mode,
       });
-      return finish(200, result, { hits: result.total });
+      return finish(200, result, { hits: result.total, mode: result.mode, ...(result.note ? { note: result.note } : {}) });
     } catch (err) {
       return finish(500, { error: `${kind} failed` }, { error: String((err as Error)?.message || err).slice(0, 300) });
     }
