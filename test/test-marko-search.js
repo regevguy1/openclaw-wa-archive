@@ -277,6 +277,11 @@ const texts = (r) => r.body.results.map((h) => h.text).sort();
     ['UK 447554112498 and +44 7554 112498', 'UK [redacted] and [redacted]'],
     ['tag @972527502700 please', 'tag [redacted] please'],
     ['jid 972541234567@s.whatsapp.net', 'jid [redacted]'],
+    ['@14181624658762 can you check this', '[redacted] can you check this'],
+    ['@141816246587621 hi', '[redacted] hi'],
+    ['ok\n@141816246587621 next line', 'ok\n[redacted] next line'],
+    ['thanks @141816246587621, done', 'thanks [redacted], done'],
+    ['(@141816246587621)', '([redacted])'],
     [J('key s', 'k-proj-', 'FAKEfakeFAKEfake', '0000EXAMPLE'), 'key [redacted]'],
     [J('token gh', 'p_', 'FAKEfakeFAKEfakeFAKEfake', '0000EXAMPLE'), 'token [redacted]'],
     [J('pass', 'word: ', 'Fake', 'Pass1'), 'password: [redacted]'],
@@ -290,6 +295,7 @@ const texts = (r) => r.body.results.map((h) => h.text).sort();
   for (const [a, b] of cases) assert.strictEqual(red(a), b, `redact: ${a}`);
   const keep = [
     'campaign 120212345678901234 spent $1,234.56 on 2026-12-16',
+    'mail guy@12345678901.com and @mike hi',
     'commit e17f394 and 2ec3625fa9b1c4d3e2f1a0b9c8d7e6f5a4b3c2d1',
     'id 88a0d7c5-c6af-463d-81b8-2195abcd3aca at 14:17, 16.12.2026',
     'the password manager is LastPass; reset the token tomorrow',
