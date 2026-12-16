@@ -14,9 +14,16 @@
  *
  * Safety model (everything fails closed):
  *  - No token configured → 503. Wrong/missing token → 401. Constant-time compare on sha256 digests.
- *  - ONLY chats listed in the allowlist file are searchable. Missing/empty/invalid file → zero hits.
- *  - Denylist always wins over the allowlist: private/confidential groups (private-groups.md +
- *    wa-groups-board exclusions.json + a built-in copy of the AGENTS.md list), DMs, test chats.
+ *  - Access file (marko-archive-chats.json) has two modes (Guy, Dec 16 2026):
+ *      "mode": "denylist" → every WhatsApp group (@g.us) and every Streams stream (streamsAi row with a
+ *        stream uuid) in the archive is searchable, incl. chats that appear later, minus the denylist.
+ *      no mode / any other value → allowlist: ONLY chats listed in `chats` are searchable (safe default).
+ *    Missing/invalid file → zero hits in both modes. Empty allowlist → zero hits.
+ *  - Denylist always wins: private/confidential groups (private-groups.md + wa-groups-board
+ *    exclusions.json incl. 'unsure' + a built-in copy of the AGENTS.md list) + the file's `deny` array
+ *    (WA groups or stream ids). DMs are structurally impossible (only @g.us / stream ids are ever accepted).
+ *  - Test chats (name matches TEST_NAME_RE) are dropped unless the `chats` entry has "force": true.
+ *    force never bypasses the denylist.
  *  - Importer traps dropped: sub-agent / cron session rows, legacy session-UUID rows whose real chat
  *    can't be read from the message envelope, Streams rows with deleted:true, duplicate sends
  *    (same chat + same text within 60s, the earliest copy is kept), manual delete list.
@@ -134,20 +141,42 @@ export function tokenMatches(presented: string, expected: string): boolean {
 }
 
 // ── allowlist / denylist ───────────────────────────────────────────────────
-export interface AllowEntry { source: 'whatsapp' | 'streams'; id: string; name?: string }
+export interface AllowEntry { source: 'whatsapp' | 'streams'; id: string; name?: string; force?: boolean }
+export type AccessMode = 'allowlist' | 'denylist';
+export interface AccessConfig { mode: AccessMode; chats: AllowEntry[]; deny: string[] }
+
+function toEntry(e: any): AllowEntry | null {
+  if (!e || typeof e.id !== 'string') return null;
+  const id = e.id.trim();
+  const name = typeof e.name === 'string' ? e.name : undefined;
+  const force = e.force === true;
+  if (WA_GROUP_RE.test(id)) return { source: 'whatsapp', id, name, force };
+  if (STREAM_ID_RE.test(id)) return { source: 'streams', id, name, force };
+  return null; // anything else (DM phone numbers, @s.whatsapp.net, @lid, junk) is ignored on purpose
+}
+
+/**
+ * Reads the access file. null = missing / unreadable / wrong shape (→ zero hits).
+ * mode is 'denylist' only when the file says exactly "denylist"; anything else = allowlist.
+ */
+export function loadAccessConfig(p?: string): AccessConfig | null {
+  const j = readJson(p);
+  if (!j || typeof j !== 'object') return null;
+  const rawChats: any[] = Array.isArray(j) ? j : Array.isArray(j.chats) ? j.chats : [];
+  const chats: AllowEntry[] = [];
+  for (const e of rawChats) { const x = toEntry(e); if (x) chats.push(x); }
+  const deny: string[] = [];
+  const rawDeny: any[] = !Array.isArray(j) && Array.isArray(j.deny) ? j.deny : [];
+  for (const d of rawDeny) {
+    const id = typeof d === 'string' ? d : d?.id;
+    if (typeof id === 'string' && id.trim()) deny.push(id.trim());
+  }
+  const mode: AccessMode = !Array.isArray(j) && j.mode === 'denylist' ? 'denylist' : 'allowlist';
+  return { mode, chats, deny };
+}
 
 export function loadAllowlist(p?: string): AllowEntry[] {
-  const j = readJson(p);
-  const raw: any[] = Array.isArray(j) ? j : Array.isArray(j?.chats) ? j.chats : [];
-  const out: AllowEntry[] = [];
-  for (const e of raw) {
-    if (!e || typeof e.id !== 'string') continue;
-    const id = e.id.trim();
-    if (WA_GROUP_RE.test(id)) out.push({ source: 'whatsapp', id, name: e.name });
-    else if (STREAM_ID_RE.test(id)) out.push({ source: 'streams', id, name: e.name });
-    // anything else (DM phone numbers, @s.whatsapp.net, @lid, junk) is ignored on purpose
-  }
-  return out;
+  return loadAccessConfig(p)?.chats || [];
 }
 
 export function loadDenylist(o: MarkoSearchOptions): Set<string> {
@@ -336,21 +365,37 @@ interface Ctx {
   neighbours: any;
 }
 
-/** Allowlist minus denylist, names, delete list. null = nothing is allowed. */
+/** (Allowlist | every group+stream in the DB) minus denylist, names, delete list. null = nothing is allowed. */
 function buildContext(o: MarkoSearchOptions): Ctx | null {
-  const allow = loadAllowlist(o.allowlistPath);
-  if (allow.length === 0) return null;
+  const cfg = loadAccessConfig(o.allowlistPath);
+  if (!cfg) return null;
+  if (cfg.mode === 'allowlist' && cfg.chats.length === 0) return null;
   const deny = loadDenylist(o);
+  for (const id of cfg.deny) deny.add(id);
   const deleted = loadDeletedIds(o.deletedIdsPath);
 
   // Allowed set after the denylist; names from live sources.
   const waNames = readJson(o.waGroupNamesPath) || {};
   const streamsAllowed = readJson(o.streamsAccessPath)?.allowed || {};
+  const db = o.getDb();
   const allowed = new Map<string, AllowEntry>();
-  for (const e of allow) if (!deny.has(e.id)) allowed.set(e.id, e);
+  if (cfg.mode === 'denylist') {
+    // Every WA group and every Streams stream the archive has, now and in the future. Only streamsAi rows
+    // count as streams: legacy WhatsApp session-UUID rows look like uuids too and must not become "streams".
+    const rows = db.prepare(
+      `SELECT DISTINCT chat_id, channel FROM messages WHERE chat_id LIKE '%@g.us' OR channel = 'streamsAi'`
+    ).all() as any[];
+    for (const r of rows) {
+      const id = String(r.chat_id || '');
+      if (WA_GROUP_RE.test(id)) allowed.set(id, { source: 'whatsapp', id });
+      else if (r.channel === 'streamsAi' && STREAM_ID_RE.test(id)) allowed.set(id, { source: 'streams', id });
+    }
+  }
+  // Explicit entries: the whole list in allowlist mode; name hints + force flags in denylist mode.
+  for (const e of cfg.chats) allowed.set(e.id, e);
+  for (const id of deny) allowed.delete(id);
   if (allowed.size === 0) return null;
 
-  const db = o.getDb();
   const ids = [...allowed.keys()];
 
   // Latest non-empty chat_name stored in the DB, per allowed chat.
@@ -409,7 +454,7 @@ function rowToHit(o: MarkoSearchOptions, ctx: Ctx, r: any): { hit: Hit; chatId: 
   const entry = ctx.allowed.get(chatId)!;
   const name = ctx.nameFor(chatId, r.chat_name, env.subject || envelopeInfo(r.content).subject || meta.streamTitle);
   if (!name) return null;
-  if (TEST_NAME_RE.test(name)) return null;
+  if (TEST_NAME_RE.test(name) && !entry.force) return null; // force (explicit entry) skips only this check
 
   // Manual delete list: archive row id, WhatsApp message id (metadata / envelope), Streams message id.
   const waMsgId: string | undefined = meta.messageId || meta.message_id || (r.content || '').match(/"message_id"\s*:\s*"([^"]+)"/)?.[1];

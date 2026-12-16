@@ -311,6 +311,73 @@ const texts = (r) => r.body.results.map((h) => h.text).sort();
   assert.strictEqual(r.body.results[0].text, 'zebra contact [redacted], password: [redacted]');
   console.log('ok - phones, jids and secrets → [redacted] in returned text; ids, dates, metrics, hex SHAs kept');
 
+  // ── denylist mode (Guy, Dec 16 2026) ──
+  {
+    const STREAM2 = '01a2aaaa-bbbb-7ccc-8ddd-eeeeffff0001';   // not listed anywhere, name only on the row
+    const STREAM_DENY = '01a0c998-8aca-732a-959b-11b5952ae330'; // on the file's deny list
+    const UNSURE = '120363000000000088@g.us';                  // exclusions.json 'unsure' bucket
+    fs.writeFileSync(files.excl, JSON.stringify({ _doc: 'x', personal: ['120363000000000077@g.us'], unsure: [UNSURE] }));
+    add({ chat: STREAM2, id: 'dl-s2', channel: 'streamsAi', type: 'thread', name: 'Brand New Stream', sk: `agent:main:streams-ai:group:${STREAM2}:thread:t`, content: 'quokka new stream' });
+    add({ chat: STREAM_DENY, id: 'dl-sd', channel: 'streamsAi', type: 'thread', name: "Guy's home", sk: `agent:main:streams-ai:group:${STREAM_DENY}:thread:t`, content: 'quokka home stream' });
+    add({ chat: NOTALLOWED, id: 'dl-na', name: 'Not allowed', content: 'quokka unlisted group' });
+    add({ chat: UNSURE, id: 'dl-un', name: 'Unsure group', content: 'quokka unsure' });
+    add({ chat: PRIV, id: 'dl-priv', name: 'Re-branding Marketing', content: 'quokka confidential' });
+    add({ chat: PRIV_MD, id: 'dl-md', name: 'Private md group', content: 'quokka private md' });
+    add({ chat: TESTG, id: 'dl-test', name: 'SignupForAgent-Tests', content: 'quokka test chat' });
+    add({ chat: NONAME, id: 'dl-noname', content: 'quokka nameless' });
+    add({ chat: DM, id: 'dl-dm', type: 'direct', name: 'Dana', sk: `agent:main:whatsapp:direct:${DM}`, content: 'quokka DM' });
+    add({ chat: '972500000000@s.whatsapp.net', id: 'dl-dm2', type: 'direct', name: 'Dana', content: 'quokka DM jid' });
+    // legacy WhatsApp session-UUID row with no envelope: looks like a uuid but must NOT count as a stream
+    add({ chat: 'd1ef9798-0000-4000-8000-0000000000aa', id: 'dl-leg', sk: 'd1ef9798-0000-4000-8000-0000000000aa', name: 'Legacy', content: 'quokka legacy uuid' });
+    const setCfg = (cfg) => fs.writeFileSync(files.allow, JSON.stringify(cfg));
+    const ids = async (q = 'quokka') => (await call({ query: q, limit: 50 }, auth)).body.results.map((h) => h.id).sort();
+
+    // no mode → allowlist behavior: unlisted group / stream are not searchable
+    setCfg({ chats: [{ id: WORK }] });
+    assert.deepStrictEqual(await ids(), [], 'no mode = allowlist: nothing outside the list');
+    setCfg({ mode: 'everything', chats: [{ id: WORK }] });
+    assert.deepStrictEqual(await ids(), [], 'unknown mode = allowlist');
+    setCfg({ mode: 'denylist', chats: [] });
+    fs.writeFileSync(files.allow, 'garbage{');
+    assert.deepStrictEqual(await ids(), [], 'invalid file = zero hits');
+    console.log('ok - denylist: no/unknown mode keeps allowlist behavior, invalid file → zero hits');
+
+    setCfg({ mode: 'denylist', chats: [], deny: [{ id: STREAM_DENY, name: "Guy's home" }] });
+    let got = await ids();
+    assert.deepStrictEqual(got, ['dl-na', 'dl-s2'], `denylist mode hits: ${got}`);
+    r = await call({ query: 'quokka', limit: 50 }, auth);
+    assert.strictEqual(r.body.results.find((h) => h.id === 'dl-s2').chat, 'Brand New Stream');
+    assert.strictEqual(r.body.results.find((h) => h.id === 'dl-s2').source, 'streams');
+    // earlier fixtures: unlisted WORK/LIVE/STREAM still searchable, private/DM never
+    r = await call({ query: 'zebra', limit: 50 }, auth);
+    const zt = JSON.stringify(r.body);
+    assert.ok(zt.includes('zebra live named') && zt.includes('zebra on streams') && zt.includes('zebra not allowed'));
+    for (const bad of ['confidential', 'private md', 'personal', 'in a DM', 'legacy private', 'test chat'])
+      assert.ok(!zt.includes(bad), `denylist mode leaked: ${bad}`);
+    console.log('ok - denylist mode: unlisted group + new stream searchable; deny streams, private/personal/unsure groups, DMs, test chats, nameless, legacy uuid rows blocked');
+
+    // force: bypasses the test-name filter, never the denylist; names in chats rescue nameless chats
+    setCfg({ mode: 'denylist', deny: [STREAM_DENY], chats: [
+      { id: TESTG, force: true }, { id: PRIV, force: true }, { id: STREAM_DENY, force: true, name: 'x' }, { id: NONAME, name: 'Hinted Name' },
+    ] });
+    got = await ids();
+    assert.deepStrictEqual(got, ['dl-na', 'dl-noname', 'dl-s2', 'dl-test'], `force hits: ${got}`);
+    setCfg({ chats: [{ id: TESTG, force: true }, { id: PRIV, force: true }] });
+    assert.deepStrictEqual(await ids(), ['dl-test'], 'force works in allowlist mode too, still never past the denylist');
+    setCfg({ chats: [{ id: TESTG }] });
+    assert.deepStrictEqual(await ids(), [], 'without force the test chat stays out');
+    console.log('ok - force: skips test-name filter only; denylist (built-in + deny array) still wins; chats names used in denylist mode');
+
+    // conversation endpoint follows the same mode
+    setCfg({ mode: 'denylist', deny: [STREAM_DENY] });
+    assert.ok(ms.runMarkoConversation(opts, { id: 'dl-s2' }), 'conversation works on an unlisted stream');
+    assert.strictEqual(ms.runMarkoConversation(opts, { id: 'dl-sd' }), null, 'conversation 404 on a denied stream');
+    assert.strictEqual(ms.runMarkoConversation(opts, { id: 'dl-dm' }), null, 'conversation 404 on a DM');
+    assert.strictEqual(ms.runMarkoConversation(opts, { id: 'dl-priv' }), null, 'conversation 404 on a private group');
+    console.log('ok - conversation endpoint respects denylist mode');
+    setAllow(ALL);
+  }
+
   // ── log ──
   const lines = fs.readFileSync(files.log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(lines.length >= 15);
