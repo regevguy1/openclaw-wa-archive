@@ -95,11 +95,13 @@ export function handleMessageReceived(event: any): void {
  * Handle outbound messages via message_sent (api.on legacy path).
  * Kept for backward compatibility — message_sending hook is the primary capture path.
  */
-export function handleMessageSent(event: any): void {
+export function handleMessageSent(event: any, hookCtx?: any): void {
   try {
     const ctx = event?.context || event;
     const metadata = ctx.metadata || event.metadata || {};
-    const channelId = ctx.channelId || ctx.channel || metadata.channel || metadata.provider || 'whatsapp';
+    // Nov 15 2026: core passes channelId in the 2nd (ctx) arg, not in the event.
+    // Ignoring it made every non-WhatsApp send (e.g. streams-ai cron posts) land as channel='whatsapp'.
+    const channelId = hookCtx?.channelId || ctx.channelId || ctx.channel || metadata.channel || metadata.provider || 'whatsapp';
     const chatId = resolveChatId(ctx, metadata, ctx.to || event.to);
     debugLog('message_sent', chatId, ctx.content || ctx.body || event.content);
     if (channelId && !SUPPORTED_CHANNELS.has(channelId)) return;
